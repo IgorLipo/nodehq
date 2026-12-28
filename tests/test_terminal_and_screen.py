@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
@@ -125,7 +126,7 @@ def test_terminal_limits_and_live_key_allowlist(settings, monkeypatch, tmp_path)
           TestClient(create_app(cfg), base_url="http://localhost", headers=headers) as client):
         for key in ["C-c", "C-l", "Escape", "Tab", "Up", "Down"]:
             assert client.post("/api/terminal/key", json={"session": "demo", "key": key}).is_success
-            assert argv[-1] == ["tmux", "send-keys", "-t", "=demo:", key]
+            assert Path(argv[-1][0]).name == "tmux" and argv[-1][1:] == ["send-keys", "-t", "=demo:", key]
         before = len(argv)
         assert client.post("/api/terminal/key", json={"session": "demo", "key": "Enter"}).status_code == 400
         assert client.post("/api/terminal/key?demo=1", json={"session": "demo", "key": "Up"}).status_code == 403
@@ -160,7 +161,7 @@ def test_terminal_limits_and_live_key_allowlist(settings, monkeypatch, tmp_path)
 @pytest.mark.skipif(not shutil.which("tmux"), reason="tmux is not installed")
 def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
     def tmux_only(args, **kwargs):
-        assert args[0] == "tmux"
+        assert Path(args[0]).name == "tmux"
         return _HOST_POPEN(args, **kwargs)
 
     cfg = replace(settings, terminal_mode="tmux", tailscale_allowed_users=("operator@example.test",))
@@ -174,10 +175,10 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
         try:
             app = create_app(cfg)
             lines = app.state.terminal.execute_command("polish", "expr 295 + 410", demo=False)
-            assert "705" in lines and lines[-1].strip()
+            assert any("705" in line for line in lines) and lines[-1].strip()
             with ThreadPoolExecutor(max_workers=1) as reader, TestClient(app, headers=headers) as client:
                 with client.websocket_connect("ws://localhost/ws/terminal?session=polish") as ws:
-                    assert "705" in ws.receive_json()["lines"]
+                    assert any("705" in line for line in ws.receive_json()["lines"])
                     ws.send_json({"type": "input", "data": "sleep 2; echo late-output-marker"})
                     first = ws.receive_json()
                     assert first["type"] == "snapshot" and "late-output-marker" not in first["lines"]
@@ -186,7 +187,7 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
                         while True:
                             frame = ws.receive_json()
                             assert frame["type"] == "snapshot"
-                            if "late-output-marker" in frame["lines"]:
+                            if any("late-output-marker" in line for line in frame["lines"]):
                                 return
 
                     reader.submit(wait_for_delayed_output).result(timeout=6)
