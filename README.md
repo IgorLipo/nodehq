@@ -2,6 +2,8 @@
 
 A self-hosted Tailscale fleet dashboard, Local AI telemetry monitor, and Add-to-Home-Screen phone app (iOS & Android) in one lightweight Python package.
 
+**[Try the live read-only demo →](https://nodehq.apps.grok.bot)** (no install or Tailscale required).
+
 ![NodeHQ Desktop and Mobile](docs/media/nodehq-hero.png)
 
 ## Quick Start (30 seconds)
