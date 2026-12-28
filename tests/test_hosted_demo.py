@@ -109,6 +109,24 @@ def test_hosted_demo_is_public_read_only_and_sanitized(settings) -> None:
         assert response.json()["detail"] == "Read-only demo"
 
 
+def test_hosted_demo_imports_on_read_only_filesystem(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NODEHQ_DEMO", "1")
+    monkeypatch.setenv("NODEHQ_HOSTED_DEMO", "1")
+    monkeypatch.setenv("NODEHQ_DB_PATH", ":memory:")
+    monkeypatch.delenv("NODEHQ_AUDIT_LOG", raising=False)
+    tmp_path.chmod(0o555)
+    try:
+        cfg = load_settings(dotenv_path=tmp_path / ".env.missing")
+        client = TestClient(create_app(cfg), base_url="https://nodehq.example")
+        response = client.get("/", headers={"Host": "nodehq.example"})
+        assert response.status_code == 200
+        assert "NodeHQ" in response.text
+        assert client.get("/api/meta", headers={"Host": "nodehq.example"}).json()["read_only"] is True
+    finally:
+        tmp_path.chmod(0o755)
+
+
 def test_hosted_demo_websocket_rejects_commands(settings) -> None:
     client = _hosted_client(settings)
     headers = {"Host": "nodehq.example", "Origin": "https://public-nodehq.example", "X-Forwarded-Proto": "https"}
