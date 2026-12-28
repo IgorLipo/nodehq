@@ -1,0 +1,533 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import path from "node:path";
+const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const PROOF_DIR = process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof");
+
+function findChrome() {
+  const names = ["chromium", "google-chrome", "chromium-browser"];
+  const dirs = (process.env.PATH || "").split(path.delimiter);
+  const candidates = process.env.CHROME_PATH ? [process.env.CHROME_PATH] : [
+    ...dirs.flatMap(dir => names.map(name => path.join(dir, name))),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  ];
+  return candidates.find(candidate => {
+    try { accessSync(candidate, constants.X_OK); return true; }
+    catch { return false; }
+  });
+}
+
+const executablePath = findChrome();
+const { chromium } = await import("playwright-core").catch(() => ({}));
+if (!chromium || !executablePath) {
+  console.error(!chromium ? "playwright-core is unavailable." : "Chrome/Chromium is unavailable. Check CHROME_PATH.");
+  process.exit(process.argv.includes("--check") ? 77 : 1);
+}
+const launchOptions = {
+  executablePath,
+  headless: true,
+  args: ["--no-sandbox", "--disable-dev-shm-usage"],
+};
+if (process.argv.includes("--check")) {
+  try {
+    const probe = await chromium.launch(launchOptions);
+    await probe.close();
+  } catch (error) {
+    console.error("Chrome/Chromium could not start: " + error.message.split("\n")[0]);
+    process.exit(77);
+  }
+  process.exit(0);
+}
+
+const listener = createServer();
+listener.listen(0, "127.0.0.1");
+await once(listener, "listening");
+const PORT = listener.address().port;
+await new Promise(resolve => listener.close(resolve));
+
+mkdirSync(PROOF_DIR, { recursive: true });
+const work = mkdtempSync(path.join(PROOF_DIR, "e2e-"));
+const SHARED_DIR = path.join(work, "shared");
+mkdirSync(SHARED_DIR);
+const BASE_URL = `http://127.0.0.1:${PORT}`;
+
+async function waitForHealth(url, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error("Server did not become healthy in time");
+}
+
+async function screenshot(page, filename) {
+  const options = { path: path.join(PROOF_DIR, filename) };
+  try {
+    await page.screenshot(options);
+  } catch (error) {
+    if (!error.message.includes("Page.captureScreenshot") || !error.message.includes("Unable to capture screenshot")) throw error;
+    await page.screenshot(options);
+  }
+}
+
+async function assertNoHorizontalOverflow(page, label) {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  assert.ok(
+    metrics.scrollWidth <= metrics.clientWidth + 1,
+    `Horizontal overflow on ${label}: scrollWidth=${metrics.scrollWidth} > clientWidth=${metrics.clientWidth}`
+  );
+}
+
+const server = spawn(
+  existsSync(path.join(ROOT, ".venv/bin/python")) ? path.join(ROOT, ".venv/bin/python") : "python3",
+  ["-m", "nodehq"],
+  {
+    cwd: work,
+    env: {
+      ...process.env,
+      PYTHONPATH: ROOT,
+      TMPDIR: work,
+      NODEHQ_HOST: "127.0.0.1",
+      NODEHQ_PORT: String(PORT),
+      TAILSCALE_ALLOWED_USERS: "",
+      NODEHQ_API_TOKEN: "",
+      NODEHQ_ALLOWED_ORIGINS: "",
+      FILE_BROWSER_ROOT: SHARED_DIR,
+      NODEHQ_DB_PATH: ":memory:",
+      NODEHQ_DEMO: "1",
+      NODEHQ_ALLOW_NO_AUTH: "1",
+      TERMINAL_MODE: "sandbox",
+    },
+    stdio: ["ignore", "ignore", "inherit"],
+  }
+);
+
+const stopped = new Promise(resolve => server.once("close", resolve));
+server.on("error", error => console.error(error.message));
+let browser;
+try {
+  await waitForHealth(`${BASE_URL}/api/health`);
+
+  browser = await chromium.launch(launchOptions);
+
+  // 1. Desktop 1440x900 @ 2x
+  const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
+  const page = await desktopCtx.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (e) => pageErrors.push(String(e)));
+
+  await page.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
+  await page.waitForSelector(".hw-card");
+  await page.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
+  const title = await page.title();
+  assert.equal(await page.textContent("#mode-label"), "Demo");
+  assert.ok(await page.locator("#mode-dot.dot-amber").count());
+  assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
+  assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
+  assert.ok((await page.textContent("#fleet-grid")).includes("Gaming PC"));
+  await assertNoHorizontalOverflow(page, "connections-1440x900");
+  await screenshot(page, "v2-connections-home-1440x900.png");
+  await screenshot(page, "v21-library-1440x900.png");
+  assert.equal(await page.getAttribute("#fleet-grid", "data-view"), "library");
+  assert.ok(await page.locator("#jobs-strip").isVisible());
+  assert.ok(await page.locator("#refresh-btn").isVisible());
+  await page.click('.view-switch-btn[data-view="live"]');
+  await page.waitForSelector(".hw-live");
+  assert.ok((await page.locator(".hw-act").first().evaluate((el) => el.getBoundingClientRect().height)) >= 44);
+  assert.equal(await page.locator('[data-copy-ssh="gaming-pc"], [data-copy-ssh="iphone"], [data-copy-ssh="ipad"]').count(), 0);
+  await page.click('[data-copy-ssh="windows-pc"]');
+  await page.waitForFunction(() => document.querySelector("#deck-toast").textContent.includes("Copied ssh"));
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "ssh windows-pc.tailnet.ts.net");
+  assert.ok(await page.locator("#panel-connections").isVisible());
+  assert.equal(await page.locator('#fleet-grid [data-jump="terminal"]').count(), 1);
+  assert.ok(await page.locator('[data-device-id="workstation"] [data-jump="terminal"]').isVisible());
+  await assertNoHorizontalOverflow(page, "live-1440x900");
+  await screenshot(page, "v21-live-1440x900.png");
+  for (const theme of ["glacier", "slate", "dusk"]) {
+    await page.waitForSelector("body.theme-" + theme);
+    await screenshot(page, "desktop-metrics-" + theme + ".png");
+    await page.click("#theme-cycle-btn");
+  }
+  await page.click('.view-switch-btn[data-view="compact"]');
+  await page.waitForSelector(".hw-row");
+  await assertNoHorizontalOverflow(page, "compact-1440x900");
+  await screenshot(page, "v21-compact-1440x900.png");
+  await page.click('.view-switch-btn[data-view="library"]');
+  await page.waitForSelector(".hw-card .hw-img");
+  await page.click('.hw-star[data-star="ipad"]');
+  await page.waitForFunction(() => document.querySelector("#fleet-grid .hw-card")?.dataset.deviceId === "ipad");
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForSelector(".hw-card");
+  assert.equal(await page.locator("#fleet-grid .hw-card").first().getAttribute("data-device-id"), "ipad");
+  await page.click('.hw-star[data-star="ipad"]');
+  await page.click("#cmd-open-btn");
+  await page.fill("#cmd-filter-input", "refresh");
+  await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet" && res.ok()),
+    page.locator("#cmd-list").getByText("Refresh", { exact: true }).click(),
+  ]);
+
+  // Constellation Map + WoL
+  await page.click("#tab-btn-constellation");
+  await page.waitForSelector("#constellation-svg .const-node");
+  await page.click('.const-node[data-node-id="gaming-pc"]');
+  assert.match(await page.textContent("#focus-node-sub"), /Status: Not on Tailscale$/);
+  await page.click("#wol-device-btn");
+  await page.waitForSelector("#wol-toast:not(.hidden)");
+  await assertNoHorizontalOverflow(page, "constellation-1440x900");
+  await screenshot(page, "v2-fleet-constellation-1440x900.png");
+
+  // Local AI Dashboard + Throughput Test
+  await page.click("#tab-btn-local-ai");
+  await page.waitForFunction(() => parseFloat(document.getElementById("kpi-gen-tps")?.textContent || "0") > 20);
+  await page.click("#run-speedtest-btn");
+  await page.waitForFunction(() => document.getElementById("speedtest-badge")?.textContent === "Complete");
+  await assertNoHorizontalOverflow(page, "local-ai-1440x900");
+  await screenshot(page, "v2-local-ai-speedtest-1440x900.png");
+
+  // Files & Clipboard Sync
+  await page.click("#tab-btn-files");
+  await page.waitForSelector(".file-row");
+  assert.equal(await page.textContent("#files-count"), "1 item");
+  await page.click("#clipboard-push-btn");
+  assert.match(await page.textContent("#deck-toast"), /Enter text/);
+  const uploadCalls = [];
+  page.on("request", req => {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname.startsWith("/api/files/upload/")) uploadCalls.push(pathname.split("/").pop());
+  });
+  await page.setInputFiles("#nodehq-file-input", { name: "empty.txt", mimeType: "text/plain", buffer: Buffer.alloc(0) });
+  await page.click("#nodehq-upload-btn");
+  await page.waitForFunction(() => document.querySelector("#upload-feedback").textContent.includes("empty.txt (0 B)"));
+  assert.deepEqual(uploadCalls, ["init", "complete"]);
+  await page.evaluate(() => Object.defineProperty(window.crypto, "subtle", { configurable: true, value: undefined }));
+  await page.click("#nodehq-upload-btn");
+  assert.match(await page.textContent("#upload-feedback"), /HTTPS.*localhost/);
+  assert.deepEqual(uploadCalls, ["init", "complete"]);
+  await page.evaluate(() => delete window.crypto.subtle);
+
+  // The server checks the digest across a chunk boundary and a two-block padding boundary.
+  const fileBytes = Buffer.alloc(262144 + 57);
+  for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = i % 251;
+  await page.evaluate(() => {
+    File.prototype.arrayBuffer = () => { throw new Error("Whole-file read"); };
+  });
+  await page.setInputFiles("#nodehq-file-input", { name: "chunks.bin", mimeType: "application/octet-stream", buffer: fileBytes });
+  await page.click("#nodehq-upload-btn");
+  await page.waitForFunction(() => document.querySelector("#upload-feedback").textContent.includes("Uploaded chunks.bin"));
+  assert.deepEqual(uploadCalls.slice(2), ["init", "chunk", "chunk", "complete"]);
+  await page.route("**/api/files/upload/init?*", route => route.fulfill({ status: 400, json: { detail: "Quota exhausted" } }));
+  await page.evaluate(() => { File.prototype.slice = () => { throw new Error("Read before admission"); }; });
+  await page.click("#nodehq-upload-btn");
+  await page.waitForFunction(() => document.querySelector("#upload-feedback").textContent === "Quota exhausted");
+  await page.evaluate(() => { delete File.prototype.arrayBuffer; delete File.prototype.slice; });
+  await page.unroute("**/api/files/upload/init?*");
+  await page.fill("#clipboard-input", "NodeHQ v2 synced snippet");
+  await page.click("#clipboard-push-btn");
+  await page.waitForFunction(() => document.getElementById("clipboard-history")?.textContent?.includes("NodeHQ v2 synced snippet"));
+  await assertNoHorizontalOverflow(page, "files-1440x900");
+  await screenshot(page, "v2-files-clipboard-1440x900.png");
+
+  // Services & Blender Render
+  await page.click("#tab-btn-services");
+  await page.waitForSelector("#panel-services.active");
+  await page.waitForSelector("#blender-hero-card");
+  assert.ok((await page.textContent("#panel-services")).includes("Blender") || (await page.textContent("#blender-project-title")).length > 0);
+  assert.ok(await page.evaluate(() => document.body.classList.contains("theme-glacier")), "Services view should stay on Glacier");
+  await assertNoHorizontalOverflow(page, "services-1440x900");
+  await screenshot(page, "v2-services-blender-1440x900.png");
+
+  // ⌘K Command Palette
+  await page.keyboard.press("Control+k");
+  await page.waitForSelector("#cmd-modal:not(.hidden)");
+  await page.waitForSelector("#cmd-sheet");
+  await assertNoHorizontalOverflow(page, "command-palette-1440x900");
+  await screenshot(page, "v2-command-palette-1440x900.png");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#cmd-modal", { state: "hidden" });
+
+  // Submit in the same browser task that creates the socket so it is still connecting.
+  await page.evaluate(() => {
+    document.querySelector("#tab-btn-terminal").click();
+    document.querySelector("#term-input").value = "help";
+    document.querySelector("#term-input-form").requestSubmit();
+  });
+  await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("$ help"));
+  assert.equal(await page.textContent("#term-active-label"), "workstation.tailnet.ts.net · local-ai");
+
+  // Exercise failure and recovery without connecting the test server to a real tailnet.
+  await page.route("**/api/meta", route => route.fulfill({ status: 401, json: { detail: "Missing identity" } }));
+  await page.reload();
+  await page.waitForSelector("#connection-error");
+  assert.match(await page.textContent("#connection-error"), /401.*Missing identity/);
+  assert.ok(await page.locator("#mode-dot.dot-gray").count());
+  assert.ok(await page.locator("#panel-connections").isHidden());
+  assert.ok(await page.locator("#tab-btn-local-ai").isHidden());
+  await page.unroute("**/api/meta");
+  await page.route("**/api/meta", route => route.fulfill({ json: { demo_mode: false, local_ai_configured: true, screen_control_enabled: false } }));
+  await page.route("**/api/fleet?*", route => route.fulfill({ status: 503, json: { detail: "No authentication credentials configured" } }));
+  await page.route("**/api/local-ai?*", route => route.fulfill({ json: {
+    mode: "live", configured: true, history: [{ gen_tps: 12 }, { gen_tps: 10 }], models: { models: [{ id: "installed", label: "Installed" }], switch_supported: false }
+  } }));
+  await page.click("#connection-retry");
+  await page.waitForFunction(() => document.querySelector("#connection-error").textContent.includes("503"));
+  assert.match(await page.textContent("#connection-error"), /Run nodehq init/);
+  assert.equal(await page.textContent("#side-tailnet-meta"), "Disconnected");
+  await page.unroute("**/api/fleet?*");
+  await page.route("**/api/fleet?*", route => route.fulfill({ json: { mode: "live", devices: [], notice: "No peers found" } }));
+  await page.click("#refresh-btn");
+  await page.waitForFunction(() => document.querySelector("#fleet-grid").textContent.includes("No peers found"));
+  assert.ok(await page.locator("#connection-error").isHidden());
+  await page.route("**/api/fleet/topology?*", route => route.fulfill({ json: { nodes: [], links: [] } }));
+  await page.click("#tab-btn-constellation");
+  await page.waitForSelector("#constellation-empty");
+  assert.ok(await page.locator("#constellation-svg").isHidden());
+  assert.ok(await page.locator("#side-model-select").isDisabled());
+  await page.click("#tab-btn-services");
+  await page.waitForSelector("#services-grid [data-act=health]");
+  assert.equal(await page.locator("#services-grid [data-act=restart]").count(), 0);
+  await page.click("#tab-btn-local-ai");
+  await page.waitForFunction(() => document.querySelector("#kpi-gen-tps").textContent === "—");
+  assert.equal(await page.locator("#local-ai-chart").getByText(/Baseline/).count(), 0);
+  assert.equal(await page.textContent("#kpi-ctx-tokens"), "— / — tokens");
+  assert.equal(await page.textContent("#kpi-draft-pct"), "N/A");
+  assert.equal(await page.textContent("#kpi-ttft"), "");
+  assert.ok(await page.locator("#job-blender").isHidden());
+  await page.route("**/api/services?*", route => route.fulfill({ status: 500, json: { detail: "Service probe failed" } }));
+  await page.click("#tab-btn-services");
+  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Service probe failed"));
+  await page.unroute("**/api/services?*");
+  await page.route("**/api/services?*", route => route.fulfill({ json: {
+    services: ["unreachable", "not configured"].map(status => ({ name: "Example", status }))
+  } }));
+  await page.click("#tab-btn-services");
+  await page.waitForFunction(() => document.querySelector("#services-grid").textContent.includes("unreachable"));
+  assert.equal(await page.locator("#services-grid .badge-mint").count(), 0);
+  await page.route("**/api/files/list?*", route => route.fulfill({ status: 500, json: { detail: "Directory unavailable" } }));
+  await page.click("#tab-btn-files");
+  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Directory unavailable"));
+  await page.unroute("**/api/files/list?*");
+  await page.click("#tab-btn-files");
+  await page.waitForSelector("#connection-error", { state: "hidden" });
+  await page.route("**/api/screen/info?*", route => route.fulfill({ json: { snapshot_enabled: false } }));
+  let snapshots = 0;
+  page.on("request", req => { if (new URL(req.url()).pathname === "/api/screen/snapshot") snapshots++; });
+  await page.click("#tab-btn-screen");
+  assert.match(await page.textContent("#screen-unavailable"), /NODEHQ_ENABLE_SCREEN_CONTROL=1/);
+  assert.ok(await page.locator("#screen-refresh-btn").isDisabled());
+  assert.equal(snapshots, 0);
+  const socketPromise = page.waitForEvent("websocket");
+  await page.click("#tab-btn-terminal");
+  const socket = await socketPromise;
+  assert.equal(new URL(socket.url()).searchParams.get("demo"), "0");
+  await page.waitForFunction(() => document.querySelector("#term-ws-badge").textContent === "Connected");
+  // Chromium on macOS sometimes discards the old target before reporting its close.
+  // The new document must still attach a different socket in the requested mode.
+  const leaving = Promise.race([
+    socket.waitForEvent("close"),
+    page.waitForRequest(req => req.isNavigationRequest() && new URL(req.url()).searchParams.get("demo") === "1"),
+  ]);
+  const replacement = page.waitForEvent("websocket", ws => new URL(ws.url()).searchParams.get("demo") === "1");
+  await page.click("#demo-toggle");
+  await leaving;
+  assert.notEqual(await replacement, socket);
+  await page.waitForFunction(() => document.querySelector("#term-ws-badge").textContent === "Connected");
+  await page.waitForFunction(() => document.querySelector("#mode-label").textContent === "Demo");
+  assert.ok(await page.locator("#panel-terminal").isVisible());
+
+  // The transport is stubbed here so live toolbar checks never touch a host terminal.
+  await page.unroute("**/api/meta");
+  await page.route("**/api/meta", route => route.fulfill({ json: {
+    demo_mode: false, terminal_mode: "tmux", local_ai_configured: false, screen_control_enabled: false
+  } }));
+  await page.routeWebSocket("**/ws/terminal?*", ws => {
+    ws.send(JSON.stringify({ type: "attached", session: "example", mode: "tmux", host: "localhost" }));
+    for (const lines of [["immediate"], ["immediate", "late-output-marker"]]) {
+      ws.send(JSON.stringify({ type: "snapshot", session: "example", lines }));
+    }
+  });
+  const sentKeys = [];
+  await page.route("**/api/terminal/key?*", route => {
+    const { key, session } = route.request().postDataJSON();
+    assert.equal(session, "example");
+    sentKeys.push(key);
+    return route.fulfill({ json: { ok: true } });
+  });
+  let localAIPolls = 0;
+  page.on("request", req => { if (new URL(req.url()).pathname === "/api/local-ai") localAIPolls++; });
+  await page.clock.install();
+  await page.goto(BASE_URL);
+  await page.waitForSelector("#tab-btn-local-ai", { state: "hidden" });
+  await page.clock.runFor(3100);
+  assert.equal(localAIPolls, 0);
+  await page.click("#tab-btn-screen");
+  await page.clock.runFor(3100);
+  assert.equal(snapshots, 0);
+  assert.ok(await page.locator("#connection-error").isHidden());
+  // A running tab can outlive a host configuration change.
+  await page.unroute("**/api/screen/info?*");
+  await page.route("**/api/screen/info?*", route => route.fulfill({ json: { snapshot_enabled: true } }));
+  await page.route("**/api/screen/snapshot?*", route => route.fulfill({
+    status: 403, headers: { "X-Screen-Status": "disabled" }, json: { detail: "Disabled by configuration" }
+  }));
+  const disabledSnapshot = page.waitForResponse(res => new URL(res.url()).pathname === "/api/screen/snapshot");
+  await page.click("#tab-btn-screen");
+  await disabledSnapshot;
+  await page.waitForFunction(() => document.querySelector("#screen-refresh-btn").disabled);
+  await page.clock.runFor(4000);
+  assert.equal(snapshots, 1);
+  assert.ok(await page.locator("#connection-error").isHidden());
+  await page.unroute("**/api/screen/snapshot?*");
+  await page.route("**/api/screen/snapshot?*", route => route.fulfill({ status: 403, json: { detail: "Forbidden identity" } }));
+  await page.click("#tab-btn-screen");
+  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Forbidden identity"));
+  await page.click("#tab-btn-terminal");
+  await page.waitForFunction(() => document.querySelector("#term-mode-badge").textContent === "TMUX");
+  await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("late-output-marker"));
+  assert.equal(await page.textContent("#term-output"), "immediate\nlate-output-marker");
+  await page.fill("#term-input", "lla");
+  for (const [index, key] of ["C-c", "C-l", "Escape", "Tab", "Up", "Down"].entries()) {
+    const reply = page.waitForResponse(res => new URL(res.url()).pathname === "/api/terminal/key");
+    await page.click('[data-tmux-key="' + key + '"]');
+    await reply;
+    assert.equal(sentKeys[index], key);
+  }
+  assert.equal(await page.inputValue("#term-input"), "lla");
+
+  assert.equal(pageErrors.length, 0, `Desktop page errors: ${pageErrors.join("; ")}`);
+  await desktopCtx.close();
+
+  // 2. Mobile 390x844 @ 2x
+  const mobileCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    hasTouch: true,
+    isMobile: true,
+  });
+  const mPage = await mobileCtx.newPage();
+  const mErrors = [];
+  mPage.on("pageerror", (e) => mErrors.push(String(e)));
+
+  await mPage.route("**/api/meta", route => route.fulfill({ status: 401, json: { detail: "Missing identity" } }));
+  await mPage.goto(BASE_URL);
+  await mPage.waitForSelector("#connection-error");
+  assert.ok(await mPage.locator(".mobile-bottom-nav").isHidden());
+  assert.equal(await mPage.locator('[data-tab="local-ai"]:visible').count(), 0);
+  await mPage.unroute("**/api/meta");
+  await mPage.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
+  await mPage.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
+  await assertNoHorizontalOverflow(mPage, "connections-390x844");
+  await screenshot(mPage, "v2-connections-home-390x844.png");
+  await screenshot(mPage, "v21-library-390x844.png");
+  assert.ok(await mPage.locator("#demo-toggle").isVisible());
+  assert.ok(await mPage.locator("#refresh-btn").isVisible());
+  for (const theme of ["glacier", "slate", "dusk"]) {
+    await mPage.waitForSelector("body.theme-" + theme);
+    await screenshot(mPage, "mobile-header-" + theme + ".png");
+    await mPage.click("#mob-bottom-search-btn");
+    assert.ok(await mPage.getByText("Switch Theme", { exact: true }).isVisible());
+    await screenshot(mPage, "mobile-palette-" + theme + ".png");
+    await mPage.fill("#cmd-filter-input", "no-such-action");
+    assert.ok(await mPage.getByText("No matching actions").isVisible());
+    await mPage.click("#cmd-close-btn");
+    await mPage.click("#mob-theme-btn");
+  }
+  await mPage.click('.view-switch-btn[data-view="live"]');
+  await mPage.waitForSelector(".hw-live");
+  await assertNoHorizontalOverflow(mPage, "live-390x844");
+  await screenshot(mPage, "v21-live-390x844.png");
+  await mPage.click('.view-switch-btn[data-view="compact"]');
+  await mPage.waitForSelector(".hw-row");
+  await assertNoHorizontalOverflow(mPage, "compact-390x844");
+  await screenshot(mPage, "v21-compact-390x844.png");
+  await mPage.click('.view-switch-btn[data-view="library"]');
+
+  // Mobile Constellation
+  await mPage.click('.mobile-bottom-nav [data-tab="constellation"]');
+  await mPage.waitForSelector("#constellation-svg .const-node");
+  await assertNoHorizontalOverflow(mPage, "constellation-390x844");
+  await screenshot(mPage, "v2-fleet-constellation-390x844.png");
+
+  // Mobile Quick-Action bottom sheet
+  await mPage.click("#mob-bottom-search-btn");
+  await mPage.waitForSelector("#cmd-modal:not(.hidden)");
+  await mPage.waitForSelector("#cmd-sheet");
+  await assertNoHorizontalOverflow(mPage, "action-sheet-390x844");
+  await screenshot(mPage, "v2-action-sheet-390x844.png");
+  await mPage.keyboard.press("Escape");
+  await mPage.waitForSelector("#cmd-modal", { state: "hidden" });
+
+  // Mobile Action Sheet -> jump to Terminal with floating modifier bar
+  await mPage.click("#mob-bottom-search-btn");
+  await mPage.waitForSelector("#cmd-modal:not(.hidden)");
+  await mPage.fill("#cmd-filter-input", "terminal");
+  await mPage.keyboard.press("Enter");
+  await mPage.waitForSelector("#panel-terminal.active");
+  await mPage.waitForSelector("#term-mod-bar .mod-btn");
+  const input = await mPage.locator("#term-input").boundingBox();
+  const nav = await mPage.locator(".mobile-bottom-nav").boundingBox();
+  assert.ok(input.height >= 44 && input.y >= 0 && input.y + input.height <= nav.y,
+    "Terminal input must be fully visible above the navigation on entry");
+  await assertNoHorizontalOverflow(mPage, "terminal-390x844");
+  await screenshot(mPage, "v2-terminal-modbar-390x844.png");
+
+  // Mobile Action Sheet -> jump to Screen & Touch Trackpad
+  await mPage.click("#mob-bottom-search-btn");
+  await mPage.waitForSelector("#cmd-modal:not(.hidden)");
+  await mPage.fill("#cmd-filter-input", "trackpad");
+  await mPage.keyboard.press("Enter");
+  await mPage.waitForSelector("#panel-screen.active");
+  assert.ok(await mPage.locator("#screen-auto-btn").isVisible());
+  await mPage.click("#tp-left-btn");
+  await mPage.waitForFunction(() => document.getElementById("trackpad-feedback")?.textContent?.includes("click"));
+  await assertNoHorizontalOverflow(mPage, "screen-390x844");
+  await screenshot(mPage, "v2-screen-trackpad-390x844.png");
+
+  for (const tab of ["connections", "local-ai", "constellation", "terminal", "files", "screen", "services"]) {
+    await mPage.click('.mobile-bottom-nav [data-tab="' + tab + '"]');
+    if (tab === "files") {
+      // Both requests can add rows after the initial scroll to the bottom.
+      await mPage.waitForSelector("#files-list .file-row");
+      await mPage.waitForSelector("#clipboard-history > *");
+    }
+    const measured = await mPage.waitForFunction(async tab => {
+      const body = document.querySelector(".deck-body");
+      const panel = document.querySelector("#panel-" + tab + ".active");
+      if (!panel) return false;
+      body.scrollTop = body.scrollHeight;
+      const bottom = panel.getBoundingClientRect().bottom;
+      await new Promise(requestAnimationFrame);
+      if (Math.abs(bottom - panel.getBoundingClientRect().bottom) > 0.5 ||
+          body.scrollHeight - body.clientHeight - body.scrollTop > 1) return false;
+      return { bottom, scrollport: body.getBoundingClientRect().bottom,
+        navigation: document.querySelector(".mobile-bottom-nav").getBoundingClientRect().top };
+    }, tab);
+    const { bottom, scrollport, navigation } = await measured.jsonValue();
+    assert.ok(bottom <= Math.min(scrollport, navigation) + 1,
+      `${tab} content ends at ${bottom}, scrollport ends at ${scrollport}, navigation starts at ${navigation}`);
+  }
+  assert.equal(mErrors.length, 0, `Mobile page errors: ${mErrors.join("; ")}`);
+  await mobileCtx.close();
+
+  console.log("NodeHQ desktop and mobile browser checks passed.");
+} finally {
+  try { await browser?.close(); }
+  finally {
+    server.kill("SIGTERM");
+    const forceStop = setTimeout(() => server.kill("SIGKILL"), 5000);
+    await stopped;
+    clearTimeout(forceStop);
+    rmSync(work, { recursive: true, force: true });
+  }
+}

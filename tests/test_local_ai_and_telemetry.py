@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from nodehq.services.local_ai import LocalAITelemetryService, extract_draft_acceptance, parse_prometheus_metrics
+from nodehq.services.telemetry import (
+    collect_host_telemetry,
+    parse_memory_pressure,
+    parse_swapusage,
+    parse_top_cpu,
+    parse_vm_stat,
+)
+from nodehq.services.token_store import TokenUsageStore
+
+
+@pytest.mark.anyio
+async def test_overlapping_metrics_responses_do_not_look_like_a_counter_reset(tmp_path, monkeypatch):
+    endpoint = "http://localhost:8080"
+    database = tmp_path / "usage.db"
+    workers = [LocalAITelemetryService(endpoint, token_store=TokenUsageStore(database)) for _ in range(2)]
+    monkeypatch.setattr("nodehq.services.local_ai.collect_host_telemetry", lambda: {})
+    older_started = asyncio.Event()
+    release_older = asyncio.Event()
+    counts = iter([100, 101, 102, 102])
+
+    async def backend(request):
+        if request.url.path != "/metrics":
+            return httpx.Response(200, json={})
+        count = next(counts)
+        if count == 101:
+            older_started.set()
+            await release_older.wait()
+        return httpx.Response(200, text=f"llamacpp:predicted_tokens_total {count}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as client:
+        async def total(worker):
+            result = await worker.get_snapshot(client=client)
+            return result["token_usage_24h"]["total_tokens_24h"]
+
+        assert await total(workers[0]) == 0
+        async with asyncio.timeout(5):
+            older = asyncio.create_task(total(workers[0]))
+            try:
+                await older_started.wait()
+                assert await total(workers[1]) == 2
+            finally:
+                release_older.set()
+                older_total = await older
+            assert older_total == 2
+        assert await total(workers[0]) == 2
+
+SAMPLE_METRICS = """
+# HELP llamacpp:predicted_tokens_seconds Generation throughput
+# TYPE llamacpp:predicted_tokens_seconds gauge
+llamacpp:predicted_tokens_seconds{model="demo-model {q4}"} 41.2 1700000000000
+llamacpp:prompt_tokens_seconds 512.8
+llamacpp:requests_processing 1
+llamacpp:requests_deferred 0
+llamacpp:draft_tokens_accepted 820
+llamacpp:draft_tokens_total 1000
+llamacpp:bad_nan NaN
+llamacpp:bad_pos_inf +Inf
+llamacpp:bad_neg_inf -Inf
+llamacpp:bad_text not_a_number
+"""
+
+
+def test_parse_prometheus_metrics_quoted_labels_nan_inf_and_draft_acceptance() -> None:
+    parsed = parse_prometheus_metrics(SAMPLE_METRICS)
+    assert parsed["llamacpp:predicted_tokens_seconds"] == pytest.approx(41.2)
+    assert parsed["llamacpp:prompt_tokens_seconds"] == pytest.approx(512.8)
+    assert "llamacpp:bad_nan" not in parsed
+    assert "llamacpp:bad_pos_inf" not in parsed
+    assert "llamacpp:bad_neg_inf" not in parsed
+    assert "llamacpp:bad_text" not in parsed
+
+    pct, acc, tot = extract_draft_acceptance(parsed, [])
+    assert pct == pytest.approx(82.0)
+    assert acc == 820
+    assert tot == 1000
+
+
+def test_counter_pair_rate_fallback_and_dict_slots_and_live_token_store() -> None:
+    store = TokenUsageStore(":memory:")
+    svc = LocalAITelemetryService("http://127.0.0.1:8080", token_store=store)
+    counter_only_metrics = """
+llamacpp:prompt_tokens_total 10000
+llamacpp:prompt_tokens_seconds_total 20.0
+llamacpp:predicted_tokens_total 4000
+llamacpp:predicted_tokens_seconds_total 100.0
+llamacpp:draft_acceptance_rate 0.815
+"""
+    snap = svc.build_live_snapshot(
+        health={"status": "ok"},
+        props={"model_path": r"C:\models\demo-model-a.gguf", "n_ctx": 16384},
+        slots_raw={"active": [{"id": 0, "n_ctx": 16384, "n_past": 4096}], "idle": [{"id": 1, "n_ctx": 16384}]},
+        metrics_text=counter_only_metrics,
+        now=1700000000.0,
+    )
+    assert snap["model"]["name"] == "demo-model-a.gguf"
+    assert snap["performance"]["gen_tps"] == pytest.approx(40.0)
+    assert snap["performance"]["prompt_tps"] == pytest.approx(500.0)
+    assert snap["performance"]["draft_accept_pct"] == pytest.approx(81.5)
+    assert snap["slots"]["active"] == 1
+    assert snap["slots"]["total"] == 2
+    assert snap["token_usage_24h"]["prompt_tokens_24h"] == 0
+    assert snap["token_usage_24h"]["gen_tokens_24h"] == 0
+
+
+def test_extract_draft_acceptance_from_slot_timings_fallback() -> None:
+    slots = [
+        {"id": 0, "is_processing": True, "timings": {"draft_n": 200, "draft_n_accepted": 156}},
+    ]
+    pct, acc, tot = extract_draft_acceptance({}, slots)
+    assert pct == pytest.approx(78.0)
+    assert acc == 156
+    assert tot == 200
+
+
+def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu() -> None:
+    svc = LocalAITelemetryService("http://127.0.0.1:8080")
+    snap = svc.build_live_snapshot(
+        health={"status": "ok"},
+        props={"model_path": "/models/demo-model-a-Q4_K_M.gguf", "default_generation_settings": {"n_ctx": 32768}},
+        slots_raw=[{"id": 0, "is_processing": True, "n_ctx": 32768, "n_past": 8192}],
+        metrics_text=SAMPLE_METRICS,
+        now=1700000000.0,
+    )
+    assert snap["mode"] == "live"
+    assert snap["reachable"] is True
+    assert snap["model"]["name"] == "demo-model-a-Q4_K_M.gguf"
+    assert snap["model"]["ctx_pct"] == pytest.approx(25.0)
+    assert snap["performance"]["gen_tps"] == pytest.approx(41.2)
+    assert snap["performance"]["draft_accept_pct"] == pytest.approx(82.0)
+    assert snap["slots"]["active"] == 1
+    assert snap["hardware"]["gpu_load_pct"] is None
+    assert "powermetrics" in snap["hardware"]["gpu_status"]
+
+
+def test_local_ai_demo_snapshot_clearly_labeled_demo(client: TestClient) -> None:
+    res = client.get("/api/local-ai?demo=1")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["mode"] == "demo"
+    assert data["telemetry_label"] == "Demo"
+    assert data["performance"]["gen_tps"] > 30.0
+    assert data["performance"]["draft_accept_pct"] > 50.0
+    assert data["token_usage_24h"]["cloud_saved_usd_24h"] > 5.0
+    assert data["hardware"]["source"] == "demo"
+    assert len(data["history"]) >= 25
+
+
+@pytest.mark.anyio
+async def test_local_ai_unreachable_live_degrades_gracefully() -> None:
+    def _fail(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    transport = httpx.MockTransport(_fail)
+    svc = LocalAITelemetryService("http://127.0.0.1:18999")
+    async with httpx.AsyncClient(transport=transport) as http:
+        snap = await svc.get_snapshot(demo=False, client=http)
+
+    assert snap["mode"] == "live"
+    assert snap["reachable"] is False
+    assert snap["status"] == "unreachable"
+    assert snap["hardware"]["gpu_load_pct"] is None
+
+
+def test_macos_non_root_telemetry_parsers() -> None:
+    vm_sample = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               102400.
+Pages active:                             800000.
+Pages inactive:                           200000.
+Pages wired down:                         400000.
+Pages occupied by compressor:             100000.
+"""
+    vm = parse_vm_stat(vm_sample)
+    assert vm["page_size_bytes"] == 16384
+    assert vm["used_gb"] > 19.0
+
+    mp = parse_memory_pressure("The system has 68719476736 bytes\nSystem-wide memory free percentage: 44%\n")
+    assert mp["free_pct"] == pytest.approx(44.0)
+    assert mp["level"] == "normal"
+
+    sw = parse_swapusage("vm.swapusage: total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)")
+    assert sw["total_gb"] == pytest.approx(2.0)
+    assert sw["used_gb"] == pytest.approx(0.5)
+
+    cpu = parse_top_cpu("CPU usage: 22.5% user, 8.5% sys, 69.0% idle")
+    assert cpu["used_pct"] == pytest.approx(31.0)
+
+    host = collect_host_telemetry()
+    assert host["gpu_load_pct"] is None
+    assert "powermetrics" in host["gpu_status"]
+
+def test_unmeasured_live_performance_and_slots_stay_unknown():
+    service = LocalAITelemetryService("http://localhost:8080")
+    snap = service.build_live_snapshot({}, {}, None, None, host_telemetry={})
+    assert snap["model"]["ctx_total"] is None
+    assert snap["performance"]["gen_tps"] is None
+    assert snap["performance"]["baseline_tps"] is None
+    assert snap["slots"] == {"active": None, "total": None, "queued": None, "items": []}
+    snap = service.build_live_snapshot({}, {}, [], "llamacpp:predicted_tokens_seconds 0", host_telemetry={})
+    assert snap["slots"]["total"] == 0
+    assert snap["performance"]["gen_tps"] == 0
+
+
+def test_llamacpp_speedtest_counts_tokens_not_stream_chunks(settings, monkeypatch):
+    from nodehq.services.v2_hub import NodeHQV2Manager, SpeedtestUnavailableError
+    import json
+
+    final = {"stop": True, "model": "model"}
+    def handler(request):
+        messages = [{"content": "A multiple-word chunk"}, {"content": "and another."}, final]
+        return httpx.Response(200, text="\n".join("data: " + json.dumps(m) for m in messages))
+
+    client_factory = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_factory(transport=httpx.MockTransport(handler)))
+    hub = NodeHQV2Manager(settings)
+    with pytest.raises(SpeedtestUnavailableError):
+        hub._live_speedtest_llamacpp()
+    final["timings"] = {"predicted_n": 8, "predicted_per_second": 2}
+    benchmark = hub._live_speedtest_llamacpp()
+    assert benchmark["tokens_generated"] == 8
+    assert benchmark["avg_tps"] == 2
+    assert benchmark["peak_tps"] is None
+    assert benchmark["samples"] == []
+    svc = LocalAITelemetryService("http://localhost:8080")
+    svc.record_speedtest(benchmark)
+    snap = svc.build_live_snapshot({}, {}, None, None, host_telemetry={})
+    assert any(p.get("source") == "speedtest" and p["gen_tps"] == 2 for p in snap["history"])
+
+
+def test_demo_snapshot_and_benchmark_follow_selected_model(client):
+    assert client.post("/api/local-ai/switch?demo=1", json={"model_id": "demo-model-b"}).is_success
+    snapshot = client.get("/api/local-ai?demo=1").json()
+    benchmark = client.post("/api/local-ai/speedtest?demo=1").json()
+    assert snapshot["model"]["name"] == benchmark["model"] == "demo-model-b-Q4_K_M.gguf"
+    assert snapshot["performance"]["draft_accept_pct"] is None
+    assert abs(snapshot["performance"]["gen_tps"] - benchmark["avg_tps"]) < 5

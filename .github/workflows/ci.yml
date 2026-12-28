@@ -1,0 +1,39 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ['3.11', '3.12']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Install browser test driver
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: npm install --no-save --package-lock=false playwright-core@1.55.0
+      - name: Run unit, syntax and browser checks
+        env:
+          REQUIRE_E2E: ${{ (matrix.os == 'ubuntu-latest' && matrix.python == '3.12') && '1' || '0' }}
+        run: ./scripts/test.sh
+      - name: Build and test installed wheel outside checkout
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          smoke_python="$RUNNER_TEMP/wheel-venv/bin/python"
+          "$smoke_python" -m pip install -r requirements.txt
+          "$smoke_python" -m pip install --no-deps "$RUNNER_TEMP"/wheels/nodehq-*.whl
+          cd "$RUNNER_TEMP"
+          "$smoke_python" -I -c "import nodehq"
+          "$smoke_python" -I "$GITHUB_WORKSPACE/scripts/smoke-wheel.py"

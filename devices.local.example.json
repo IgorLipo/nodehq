@@ -1,0 +1,23 @@
+{
+  "_comment": "Copy to devices.local.json and replace the example addresses with your own.",
+  "aliases": {
+    "build-node": "Build Server"
+  },
+  "icons": {
+    "build-node": "linux"
+  },
+  "primary": ["build-node"],
+  "lan_devices": [
+    {
+      "id": "render-node",
+      "name": "Render Workstation",
+      "hostname": "render-node",
+      "match": ["render-node"],
+      "subtitle": "Studio LAN",
+      "os": "Windows 11",
+      "lan_ip": "192.0.2.12",
+      "mac": "02:00:00:00:00:12",
+      "icon": "gaming"
+    }
+  ]
+}

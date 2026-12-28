@@ -1,0 +1,113 @@
+# NodeHQ
+
+A self-hosted Tailscale fleet dashboard, Local AI telemetry monitor, and Add-to-Home-Screen phone app (iOS & Android) in one lightweight Python package.
+
+![NodeHQ Desktop and Mobile](docs/media/nodehq-hero.png)
+
+## Quick Start (30 seconds)
+
+```sh
+git clone https://github.com/tylerscott-scott/nodehq
+cd nodehq
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+nodehq init
+nodehq
+```
+
+![NodeHQ Walkthrough](docs/media/nodehq-walkthrough.gif)
+
+Browse devices and their Direct or DERP relay links, copy a peer’s SSH command, monitor a local llama.cpp or Ollama server, open a host terminal, or use the shared folder, clipboard, Wake-on-LAN, and optional macOS screen controls. On iOS or Android, open your Tailscale Serve URL and tap **Add to Home Screen** for a standalone phone app.
+
+NodeHQ is an independent open-source project and is not affiliated with Tailscale Inc.
+
+The supported launchers are `python -m nodehq` and the installed `nodehq` command. Both read settings from the current directory and preserve the transport peer used for access checks. Raw Uvicorn launches are unsupported.
+
+Run the wizard from the directory where you’ll launch NodeHQ. It finds your Tailscale login and peers, checks for a local model server, and asks which folder to share. For live access, run the printed `tailscale serve` command in a second terminal and open its HTTPS address.
+
+`python -m nodehq init` also works. Use `--non-interactive` or `--yes` for detected defaults, `--dir PATH` for a different configuration directory, and `--force` to replace both configuration files. Interactive setup asks before replacing `.env` and keeps existing device customizations unless you pass `--force`. If Tailscale is offline, the default is a local demo preview.
+
+### Local Demo preview
+
+Before configuring credentials or publishing with Serve, run the isolated preview on loopback.
+
+```sh
+NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq
+```
+
+Open `http://127.0.0.1:8840/`. The preview supplies simulated devices, a temporary file share and a sandbox terminal. No-auth requires `NODEHQ_DEMO=1`. It accepts a loopback peer and a Host of `localhost`, `127.0.0.1` or `[::1]`, optionally with a port. Tailscale identity, Funnel and forwarded headers are rejected, even from a loopback connection. Live screen capture, pointer control and tmux are unavailable in this mode. Stop the preview with Ctrl+C before starting the live dashboard.
+
+## Prerequisites
+
+- Python 3.11 or newer. macOS has full host support, including local screen capture and pointer control. Linux has partial host support, including device monitoring, file sharing and tmux. Windows devices can be monitored as Tailscale peers.
+- Tailscale running on the host and your client devices, with the `tailscale` CLI on PATH or the standard macOS Tailscale app installed. Enable MagicDNS and HTTPS certificates for the tailnet. [Tailscale Serve guide](https://tailscale.com/kb/1312/serve)
+- A dedicated folder for `FILE_BROWSER_ROOT`. The default is `data/shared`. Keep personal files and secrets outside the share. Never use your home directory as the root.
+- For live macOS screen capture, grant Screen Recording permission to the process running NodeHQ. Pointer input also requires Accessibility permission. Both features require an explicit opt-in.
+- For a host shell, install `tmux` and configure an allowed Tailscale login. The default terminal runs a sandbox command set.
+
+### Deploy on your tailnet
+
+Set `TAILSCALE_ALLOWED_USERS` in `.env` to the comma-separated Tailscale logins allowed to use the dashboard. Keep the loopback defaults and leave the Demo and no-auth flags off. Start NodeHQ in one terminal, then configure Serve in a second terminal.
+
+```sh
+nodehq
+```
+
+```sh
+tailscale serve --bg http://127.0.0.1:8840
+```
+
+Open the HTTPS address printed by Serve from a device on your tailnet. Serve forwards the browser’s Tailscale identity to NodeHQ. For programmatic access, set `NODEHQ_API_TOKEN` and send it to the HTTPS endpoint in an `Authorization: Bearer <token>` or `X-API-Token` header. Use a randomly generated ASCII token of at least 16 characters. Query-string tokens are rejected. Token clients can use the Serve endpoint without a Tailscale identity header. Browser mutations require an allowed Origin or same-origin Fetch Metadata.
+
+## Configuration
+
+The launcher reads environment variables and fills missing values from `.env`. Values such as `LOCAL_LLM_LABEL=Local AI` and single-line JSON objects can be written directly. [Example configuration](.env.example)
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `NODEHQ_HOST`, `NODEHQ_PORT` | `127.0.0.1`, `8840` | Loopback upstream for Serve. |
+| `NODEHQ_ALLOW_NON_LOOPBACK` | `0` | Leave off for the supported deployment. |
+| `TAILSCALE_ALLOWED_USERS`, `NODEHQ_API_TOKEN` | empty | Browser login allowlist and optional API credential. |
+| `NODEHQ_ALLOWED_ORIGINS` | same origin | Add comma-separated browser origins (scheme and host) to the dashboard’s own origin. |
+| `NODEHQ_DEMO` (`DEMO`) | `0` | Force Demo for every request. |
+| `NODEHQ_ALLOW_NO_AUTH` | `0` | Permit a direct loopback preview with `NODEHQ_DEMO=1`. |
+| `NODEHQ_DB_PATH` | `data/nodehq.db` | SQLite store for rolling token counts. |
+| `NODEHQ_AUDIT_LOG` | `audit.jsonl` alongside the token database (normally `data/audit.jsonl`) | Private JSON-lines audit file for screen and live terminal activity. Events include actor, peer and result. |
+| `NODEHQ_ALIASES`, `NODEHQ_DEVICES_FILE` | empty, `devices.local.json` | JSON hostname-to-label overrides and the local device configuration. |
+| `NODEHQ_ENABLE_DOCS` | `0` | Enable authenticated `/docs`, `/redoc` and `/openapi.json`. Interactive docs load their UI assets from jsDelivr under a route-specific CSP. |
+| `NODEHQ_ENABLE_SCREEN_CONTROL` | `0` | Enable macOS snapshots and pointer input. |
+| `FILE_BROWSER_ROOT` | `data/shared` | Dedicated folder for browsing, downloads and checksummed uploads. |
+| `TERMINAL_MODE` | `sandbox` | Set to `tmux` for sessions on the NodeHQ host. |
+| `LOCAL_LLM_URL`, `LOCAL_LLM_LABEL` | empty, `Local AI` | Enable and name the optional llama.cpp or Ollama panel. `LLAMA_SERVER_URL` is a fallback for the URL. |
+| `LLAMA_MODEL_ALIAS` | empty | Friendly name for a model identified by a raw blob hash. |
+| `CLOUD_INPUT_USD_PER_1M`, `CLOUD_OUTPUT_USD_PER_1M` | `3.0`, `15.0` | Prices for estimated savings per million observed prompt and completion tokens. |
+| `WINDOWS_AGENT_HOSTNAME` | `Windows PC` | Windows telemetry display name. |
+| `SCREEN_VNC_URL`, `SCREEN_VNC_LABEL` | empty, `macOS Screen Sharing (Tailscale)` | Screen-sharing link and display label. |
+| `WOL_ALLOWLIST_JSON`, `WOL_DEVICES_JSON` | empty | JSON objects mapping device IDs to MAC addresses. |
+| `BLENDER_RENDER_DIR`, `BLENDER_LOG_PATH`, `BLENDER_TOTAL_FRAMES` | empty, empty, `240` | Render frame directory, optional progress log and expected frame count. |
+| `NODEHQ_TESTING` | unset | Reserved for pytest’s synthetic transport identities. |
+
+### Shared files
+
+Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share has a 1 GiB staging quota, including space reserved for assembly and chunk overhead. A concurrent upload may leave insufficient space for a new one. NodeHQ checks the full-file SHA-256 before publishing and keeps existing files when names collide.
+
+### Devices and Wake-on-LAN
+
+Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` for manual setup, to customize names, icons, and the primary device group. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads these targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
+
+### Host and model telemetry
+
+Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.
+
+The Local AI throughput probe requests a fixed token budget (300 for llama.cpp, 200 for Ollama) and measures generation in tokens per second. A model can finish early, and elapsed time depends on the model and hardware. Model switching and simulated service restarts are available in Demo.
+
+## Roadmap (Coming in v1.1)
+
+1. An optional lightweight telemetry helper for live CPU, RAM, GPU, and disk readings from other Macs, Windows PCs, and Linux machines on your tailnet.
+2. Real service controls and a live log viewer for Docker, systemd, and launchd.
+3. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
+
+## Project information
+
+[Security and private reporting](SECURITY.md) · [Development and tests](CONTRIBUTING.md) · [Artwork provenance](ASSETS.md) · [MIT license](LICENSE)

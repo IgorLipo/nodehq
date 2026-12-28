@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import mimetypes
+import os
+import stat
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from nodehq.security import PathTraversalError, is_denied_path_segment, resolve_safe_path
+
+MAX_PREVIEW_BYTES = 128 * 1024
+MAX_LIST_ENTRIES = 500
+SKIP_NAMES = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules"}
+
+
+def _format_rel(root: Path, target: Path) -> str:
+    root_real = Path(os.path.realpath(str(root)))
+    rel = target.relative_to(root_real)
+    return "" if str(rel) == "." else rel.as_posix()
+
+
+def list_directory(root: Path, rel_path: str = "") -> dict[str, Any]:
+    target = resolve_safe_path(root, rel_path)
+    if not target.exists():
+        raise FileNotFoundError("Directory not found")
+    if not target.is_dir():
+        raise NotADirectoryError("Requested path is not a directory")
+
+    entries: list[dict[str, Any]] = []
+    base_rel = _format_rel(root, target)
+    truncated = False
+    for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        if child.name in SKIP_NAMES or is_denied_path_segment(child.name):
+            continue
+        if len(entries) >= MAX_LIST_ENTRIES:
+            truncated = True
+            break
+        try:
+            child_rel = f"{base_rel}/{child.name}" if base_rel else child.name
+            resolved_child = resolve_safe_path(root, child_rel)
+            stat = resolved_child.stat()
+        except (PathTraversalError, OSError):
+            continue
+
+        is_dir = resolved_child.is_dir()
+        entries.append(
+            {
+                "name": child.name,
+                "path": _format_rel(root, resolved_child),
+                "is_dir": is_dir,
+                "size": 0 if is_dir else stat.st_size,
+                "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            }
+        )
+
+    parts = [p for p in base_rel.split("/") if p]
+    breadcrumbs = [{"label": "NodeHQ", "path": ""}]
+    acc = []
+    for part in parts:
+        acc.append(part)
+        breadcrumbs.append({"label": part, "path": "/".join(acc)})
+
+    return {
+        "root_name": Path(os.path.realpath(str(root))).name,
+        "path": base_rel,
+        "breadcrumbs": breadcrumbs,
+        "entries": entries,
+        "truncated": truncated,
+    }
+
+
+def preview_file(root: Path, rel_path: str) -> dict[str, Any]:
+    if not rel_path.strip():
+        raise FileNotFoundError("File path is required")
+    target = resolve_safe_path(root, rel_path)
+    if not target.exists() or not target.is_file():
+        raise FileNotFoundError("File not found")
+
+    mime, _ = mimetypes.guess_type(target.name)
+    with open_shared_file(root, rel_path) as fh:
+        size = os.fstat(fh.fileno()).st_size
+        raw = fh.read(MAX_PREVIEW_BYTES + 1)
+    truncated = len(raw) > MAX_PREVIEW_BYTES
+    if truncated:
+        raw = raw[:MAX_PREVIEW_BYTES]
+
+    if b"\x00" in raw:
+        return {
+            "name": target.name,
+            "path": _format_rel(root, target),
+            "size": size,
+            "mime": mime or "application/octet-stream",
+            "is_binary": True,
+            "truncated": truncated,
+            "content": None,
+        }
+
+    text = raw.decode("utf-8", errors="replace")
+    return {
+        "name": target.name,
+        "path": _format_rel(root, target),
+        "size": size,
+        "mime": mime or "text/plain",
+        "is_binary": False,
+        "truncated": truncated,
+        "content": text,
+    }
+
+
+def open_shared_file(root: Path, rel_path: str):
+    """Pin each parent directory and verify the opened file descriptor before reading."""
+    target = resolve_safe_path(root, rel_path)
+    if not target.is_file():
+        raise FileNotFoundError("File not found")
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        with ExitStack() as parents:
+            parts = target.relative_to(root.resolve()).parts
+            parent = os.open(root, flags | os.O_DIRECTORY)
+            parents.callback(os.close, parent)
+            for part in parts[:-1]:
+                parent = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+                parents.callback(os.close, parent)
+            fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent)
+    else:
+        fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise PathTraversalError("Only regular single-link files are accessible")
+    return os.fdopen(fd, "rb")

@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+
+from fastapi.testclient import TestClient
+
+from nodehq.services.fleet import parse_tailscale_status
+
+
+def _write_devices(tmp_path, monkeypatch, data: dict) -> None:
+    path = tmp_path / "devices.local.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+
+
+LAN = {
+    "lan_devices": [
+        {
+            "id": "gaming-pc",
+            "name": "Gaming PC",
+            "hostname": "gaming-pc",
+            "match": ["gaming"],
+            "subtitle": "Gaming Tower · Home LAN",
+            "icon": "gaming",
+        }
+    ]
+}
+
+
+def test_no_local_config_means_no_placeholder_devices(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "missing.json"))
+    sample = {
+        "MagicDNSSuffix": "example.tailnet.ts.net",
+        "Self": {"ID": "self-1", "HostName": "mac-studio", "TailscaleIPs": ["100.64.0.11"], "OS": "macOS", "Online": True},
+        "Peer": {"p1": {"ID": "p1", "HostName": "windows-pc", "TailscaleIPs": ["100.64.0.12"], "OS": "windows", "Online": True}},
+    }
+    parsed = parse_tailscale_status(sample)
+    assert len(parsed["devices"]) == 2
+    assert parsed["summary"]["not_joined"] == 0
+
+
+def test_configured_lan_device_shows_not_joined_then_auto_links(tmp_path, monkeypatch) -> None:
+    _write_devices(tmp_path, monkeypatch, LAN)
+    sample_without = {
+        "MagicDNSSuffix": "example.tailnet.ts.net",
+        "Self": {"ID": "self-1", "HostName": "mac-studio", "TailscaleIPs": ["100.64.0.11"], "OS": "macOS", "Online": True},
+        "Peer": {"p1": {"ID": "p1", "HostName": "windows-pc", "TailscaleIPs": ["100.64.0.12"], "OS": "windows", "Online": True}},
+    }
+    parsed = parse_tailscale_status(sample_without)
+    lan = next(d for d in parsed["devices"] if d["name"] == "Gaming PC")
+    assert lan["status"] == "not_joined"
+    assert lan["status_label"] == "Not joined"
+    assert lan["image"].endswith("gaming-pc.png")
+
+    # Once the LAN device joins Tailscale, it auto-links as online
+    sample_with = {
+        "MagicDNSSuffix": "example.tailnet.ts.net",
+        "Self": {"ID": "self-1", "HostName": "mac-studio", "TailscaleIPs": ["100.64.0.11"], "OS": "macOS", "Online": True},
+        "Peer": {"p2": {"ID": "p2", "HostName": "gaming-pc", "TailscaleIPs": ["100.64.0.33"], "OS": "windows", "Online": True}},
+    }
+    linked = parse_tailscale_status(sample_with)
+    matches = [d for d in linked["devices"] if d["name"] == "Gaming PC"]
+    assert len(matches) == 1
+    assert matches[0]["status"] == "online"
+    assert matches[0]["ip"] == "100.64.0.33"
+
+
+def test_fleet_demo_endpoint_has_six_generic_hardware_cards(client: TestClient) -> None:
+    res = client.get("/api/fleet?demo=1")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["mode"] == "demo"
+    assert data["summary"]["total"] == 6
+    names = [d["name"] for d in data["devices"]]
+    assert "Gaming PC" in names
+    assert "Workstation" in names
+    assert "Windows PC" in names
+    assert "Linux Mini PC" in names
+
+
+def test_demo_fleet_ignores_local_device_config(client: TestClient, tmp_path, monkeypatch) -> None:
+    _write_devices(tmp_path, monkeypatch, {"lan_devices": [{"id": "gaming-pc", "name": "Office Tower"}]})
+    fleet = client.get("/api/fleet?demo=1").json()
+    lan = next(d for d in fleet["devices"] if d["id"] == "gaming-pc")
+    assert lan["name"] == "Gaming PC"
+    assert lan["role"] == "Gaming Tower · Home LAN"
+    assert "Office Tower" not in str(fleet)
+    topo = client.get("/api/fleet/topology?demo=1").json()
+    node = next(n for n in topo["nodes"] if n["id"] == "gaming-pc")
+    assert node["label"] == "Gaming PC"
+
+
+def test_lan_device_mac_is_wake_on_lan_eligible(tmp_path, monkeypatch) -> None:
+    cfg = dict(LAN)
+    cfg["lan_devices"] = [dict(LAN["lan_devices"][0], mac="02:00:00:00:00:33")]
+    _write_devices(tmp_path, monkeypatch, cfg)
+    sample = {
+        "Self": {"ID": "self-1", "HostName": "mac-studio", "TailscaleIPs": ["100.64.0.11"], "OS": "macOS", "Online": True},
+        "Peer": {},
+    }
+    lan = next(d for d in parse_tailscale_status(sample)["devices"] if d["id"] == "gaming-pc")
+    assert lan["wol_eligible"] is True
+    assert lan["wol_id"] == "gaming-pc"
+
+
+def test_cards_and_topology_use_the_current_direct_address(settings, monkeypatch):
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    raw = {
+        "Self": {"ID": "self", "HostName": "server"},
+        "Peer": {"p": {"ID": "peer", "HostName": "peer", "Online": True, "Relay": "ord",
+                       "CurAddr": "192.0.2.2:1", "TailscaleIPs": ["100.64.0.2"]}},
+    }
+    cards = parse_tailscale_status(raw)["devices"]
+    assert next(card for card in cards if card["id"] == "peer")["status_label"] == "Direct"
+    hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
+    monkeypatch.setattr(hub, "_schedule_pings", lambda targets: None)
+    link, = hub.get_topology()["links"]
+    assert (link["transport"], link["relay"]) == ("DIRECT", None)
+
+
+def test_failed_ping_clears_last_success(settings, monkeypatch):
+    import threading
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+    monkeypatch.setattr(hub, "_ping_once", lambda _: (12.0, "direct"))
+    targets = {"peer": "192.0.2.2"}
+    hub._schedule_pings(targets)
+    assert list(hub._ping_hist["peer"]) == [12.0]
+    hub._ping_last.clear()
+    monkeypatch.setattr(hub, "_ping_once", lambda _: (None, None))
+    hub._schedule_pings(targets)
+    assert not hub._ping_hist.get("peer")
+    assert "peer" in hub._ping_last
+
+
+def test_wol_ui_and_dispatch_share_validated_targets(tmp_path, monkeypatch, caplog):
+    from nodehq.config import load_settings
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    _write_devices(tmp_path, monkeypatch, {
+        "WOL_ALLOWLIST_JSON": {"peer": "02:00:00:00:00:12"},
+        "lan_devices": [{"id": "bad", "mac": "invalid"}],
+    })
+    monkeypatch.setenv("WOL_DEVICES_JSON", "{")
+    settings = load_settings(tmp_path / "missing.env")
+    assert "Invalid WOL_DEVICES_JSON" in caplog.text
+    assert "Invalid devices.local.json lan_devices" in caplog.text
+    cards = parse_tailscale_status({"Peer": {"peer": {"ID": "peer"}}}, wol_allowlist=settings.wol_allowlist)["devices"]
+    ids = {card["wol_id"] for card in cards if card["wol_eligible"]}
+    assert ids == {"peer"}
+    monkeypatch.setattr("nodehq.services.v2_services._default_udp_sender", lambda *_: None)
+    assert NodeHQV2Manager(settings).wake_device("peer")["ok"]
+    path = tmp_path / "devices.local.json"
+    path.write_text("{", encoding="utf-8")
+    assert load_settings(tmp_path / "missing.env").wol_allowlist == ()
+    assert "Invalid devices.local.json configuration" in caplog.text

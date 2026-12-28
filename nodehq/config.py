@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import math
+import os
+from urllib.parse import urlsplit
+from dataclasses import dataclass
+from pathlib import Path
+
+from nodehq.devices import load_wol_allowlist
+
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def enabled(*names: str) -> bool:
+    value = next((os.environ[name] for name in names if name in os.environ), "")
+    return value.strip().lower() in {"1", "yes", "true"}
+
+
+def validate_bind(host: str, allow_no_auth: bool, allow_non_loopback: bool) -> None:
+    if host not in LOOPBACK_HOSTS and (allow_no_auth or not allow_non_loopback):
+        raise ValueError("Refusing non-loopback bind. Use loopback for no-auth mode. "
+                         "Authenticated non-loopback binds require NODEHQ_ALLOW_NON_LOOPBACK=1.")
+
+
+def numeric_env(name: str, default: int | float, minimum: int, maximum: int | None = None):
+    try:
+        value = type(default)(os.getenv(name, str(default)))
+        if not math.isfinite(value) or value < minimum or (maximum is not None and value > maximum):
+            raise ValueError
+    except (ValueError, OverflowError):
+        raise ValueError(f"Invalid {name}. Expected {type(default).__name__} >= {minimum}"
+                         + (f" and <= {maximum}." if maximum is not None else ".")) from None
+    return value
+
+
+def llm_endpoint(url: str) -> str:
+    """Validate the configured HTTP base and return its public host:port label."""
+    if not url:
+        return ""
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or any(c.isspace() for c in url)):
+            raise ValueError
+        host = parsed.hostname
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+        return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    except ValueError:
+        raise ValueError("Invalid LOCAL_LLM_URL. Expected an HTTP or HTTPS endpoint.") from None
+
+
+def load_dotenv_file(dotenv_path: Path | None = None) -> None:
+    """Load key=value pairs from .env without overwriting existing environment vars."""
+    if dotenv_path is None and os.getenv("NODEHQ_TESTING") == "1":
+        return
+    path = dotenv_path or (Path.cwd() / ".env")
+    if not path.is_file():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] in {"'", '"'} and val[-1] == val[0]:
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except OSError:
+        return
+
+
+@dataclass(frozen=True)
+class Settings:
+    host: str
+    port: int
+    tailscale_allowed_users: tuple[str, ...]
+    api_token: str
+    demo_mode: bool
+    llama_server_url: str
+    file_browser_root: Path
+    terminal_mode: str
+    screen_vnc_url: str
+    screen_vnc_label: str
+    allowed_origins: tuple[str, ...]
+    fleet_db_path: Path = Path("data/nodehq.db")
+    cloud_input_usd_per_1m: float = 3.0
+    cloud_output_usd_per_1m: float = 15.0
+    windows_agent_hostname: str = "Windows PC"
+    local_llm_label: str = "Local AI"
+    local_llm_configured: bool = False
+    allow_no_auth: bool = False
+    screen_control_enabled: bool = False
+    allow_non_loopback: bool = False
+    blender_render_dir: Path | None = None
+    blender_log_path: Path | None = None
+    blender_total_frames: int = 240
+    wol_allowlist: tuple[tuple[str, str], ...] = ()
+    audit_log: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.allow_no_auth and not self.demo_mode:
+            raise ValueError("NODEHQ_ALLOW_NO_AUTH requires NODEHQ_DEMO=1")
+        token = self.api_token.strip()
+        if self.api_token and (not self.api_token.isascii() or len(token) < 16):
+            raise ValueError("NODEHQ_API_TOKEN must contain at least 16 ASCII characters")
+        object.__setattr__(self, "api_token", token)
+
+
+def load_settings(dotenv_path: Path | None = None) -> Settings:
+    load_dotenv_file(dotenv_path)
+
+    host = os.environ.get("NODEHQ_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    allow_non_loopback = enabled("NODEHQ_ALLOW_NON_LOOPBACK")
+    allow_no_auth = enabled("NODEHQ_ALLOW_NO_AUTH")
+    validate_bind(host, allow_no_auth, allow_non_loopback)
+
+    demo_mode = enabled("NODEHQ_DEMO", "DEMO")
+    if allow_no_auth and not enabled("NODEHQ_DEMO"):
+        raise ValueError("NODEHQ_ALLOW_NO_AUTH requires NODEHQ_DEMO=1")
+    default_root = (Path.cwd() / "data" / "shared").resolve()
+    root_path = Path(os.getenv("FILE_BROWSER_ROOT", "").strip() or default_root).resolve()
+    if not demo_mode and root_path == default_root:
+        root_path.mkdir(parents=True, exist_ok=True)
+
+    raw_db = os.environ.get("NODEHQ_DB_PATH", "data/nodehq.db").strip() or "data/nodehq.db"
+    db_path = Path(raw_db) if raw_db == ":memory:" else Path(raw_db).resolve()
+
+    users_raw = os.environ.get("TAILSCALE_ALLOWED_USERS", "").strip()
+    allowed_users = tuple(u.strip().lower() for u in users_raw.split(",") if u.strip())
+
+    origins_raw = os.environ.get("NODEHQ_ALLOWED_ORIGINS", "").strip()
+    allowed_origins = tuple(o.strip() for o in origins_raw.split(",") if o.strip())
+
+    blender_dir_raw = os.environ.get("BLENDER_RENDER_DIR", "").strip()
+    blender_log_raw = os.environ.get("BLENDER_LOG_PATH", "").strip()
+
+    llm_url = (os.getenv("LOCAL_LLM_URL", "").strip() or os.getenv("LLAMA_SERVER_URL", "").strip()).rstrip("/")
+    llm_endpoint(llm_url)
+    return Settings(
+        host=host,
+        port=numeric_env("NODEHQ_PORT", 8840, 1, 65535),
+        tailscale_allowed_users=allowed_users,
+        api_token=os.environ.get("NODEHQ_API_TOKEN", ""),
+        demo_mode=demo_mode,
+        llama_server_url=llm_url,
+        file_browser_root=root_path,
+        terminal_mode=os.environ.get("TERMINAL_MODE", "sandbox").strip().lower(),
+        screen_vnc_url=os.environ.get("SCREEN_VNC_URL", "").strip(),
+        screen_vnc_label=os.environ.get("SCREEN_VNC_LABEL", "macOS Screen Sharing (Tailscale)").strip(),
+        allowed_origins=allowed_origins,
+        fleet_db_path=db_path,
+        cloud_input_usd_per_1m=numeric_env("CLOUD_INPUT_USD_PER_1M", 3.0, 0),
+        cloud_output_usd_per_1m=numeric_env("CLOUD_OUTPUT_USD_PER_1M", 15.0, 0),
+        windows_agent_hostname=os.environ.get("WINDOWS_AGENT_HOSTNAME", "Windows PC").strip() or "Windows PC",
+        allow_no_auth=allow_no_auth,
+        screen_control_enabled=enabled("NODEHQ_ENABLE_SCREEN_CONTROL") and not allow_no_auth,
+        audit_log=Path(os.environ["NODEHQ_AUDIT_LOG"]) if os.getenv("NODEHQ_AUDIT_LOG") else None,
+        allow_non_loopback=allow_non_loopback,
+        blender_render_dir=Path(blender_dir_raw).resolve() if blender_dir_raw else None,
+        blender_log_path=Path(blender_log_raw).resolve() if blender_log_raw else None,
+        blender_total_frames=numeric_env("BLENDER_TOTAL_FRAMES", 240, 1),
+        wol_allowlist=tuple(load_wol_allowlist().items()),
+        local_llm_label=os.environ.get("LOCAL_LLM_LABEL", "").strip() or "Local AI",
+        local_llm_configured=bool(llm_url),
+    )

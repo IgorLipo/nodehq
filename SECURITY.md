@@ -1,0 +1,22 @@
+# Security policy
+
+## Supported versions
+
+NodeHQ 2.1.x receives security fixes. Use the latest patch in that series. Earlier releases are unsupported.
+
+## Deployment and trust
+
+Run NodeHQ on a trusted, single-user or administratively controlled host. Bind to `127.0.0.1` and publish the loopback upstream through Tailscale Serve over HTTPS. Set `TAILSCALE_ALLOWED_USERS` to the logins that should have dashboard access. The application launcher preserves the actual transport peer when checking identity headers. Tailnet access rules and the application allowlist both apply. [Tailscale Serve](https://tailscale.com/kb/1312/serve)
+
+**Processes on the host are trusted.** Another process with access to the loopback listener can supply identity headers that look like a Serve request. Protect local accounts and restrict who can run processes on the host. Keep `NODEHQ_ALLOW_NO_AUTH` off for deployments. Reserve it for an unpublished loopback preview. If enabled, an API token grants access to the API’s host capabilities. Keep it in a secret store or a private environment file and send it in a header.
+
+## Host capabilities
+
+- The default sandbox terminal has a limited command set. Setting `TERMINAL_MODE=tmux` enables commands in real sessions as the NodeHQ OS user and requires a configured Tailscale login allowlist. Use an account with only the permissions these sessions need.
+- Live macOS screen capture and pointer input require `NODEHQ_ENABLE_SCREEN_CONTROL=1`. Grant Screen Recording for capture and Accessibility for pointer control only to the process that runs NodeHQ.
+- Use a dedicated `FILE_BROWSER_ROOT` for files you intend to share with every authorized dashboard user. Never point it at your home directory. Keep databases, credentials, and private configuration outside it.
+- Limit Wake-on-LAN to the device IDs and MAC addresses you configure in `devices.local.json`, `WOL_ALLOWLIST_JSON`, or `WOL_DEVICES_JSON`. Review the allowlist before enabling a device.
+
+## Private vulnerability reports
+
+Use **Security → Report a vulnerability** in the NodeHQ GitHub repository to open a private advisory. Include the affected version, deployment settings with secrets redacted, observed behavior, and impact. Keep vulnerability details and credentials out of public issues and pull requests. [Report privately through GitHub Security Advisories](https://github.com/tylerscott-scott/nodehq/security/advisories/new)

@@ -1,0 +1,81 @@
+"""Local device configuration and the effective live Wake-on-LAN allowlist."""
+
+import json
+import logging
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from nodehq.services.v2_services import UnknownDeviceError, build_magic_packet, validate_device_id
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _read_devices(path: Path, identity: tuple[int, int, int]) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
+    except (OSError, ValueError):
+        logger.warning("Invalid devices.local.json configuration; expected a JSON object")
+        return {}
+
+
+def local_devices() -> dict[str, Any]:
+    path = Path(os.getenv("NODEHQ_DEVICES_FILE", "").strip() or "devices.local.json").absolute()
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        logger.warning("Cannot read devices.local.json configuration")
+        return {}
+    return _read_devices(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
+
+
+def load_wol_allowlist() -> dict[str, str]:
+    targets: dict[str, str] = {}
+
+    def merge(mapping: Any, source: str, *, strict: bool = False) -> None:
+        try:
+            if not isinstance(mapping, dict):
+                raise ValueError
+            validated = {}
+            for device, mac in mapping.items():
+                if not isinstance(device, str) or not isinstance(mac, str):
+                    raise ValueError
+                device, mac = device.strip(), mac.strip()
+                validate_device_id(device)
+                build_magic_packet(mac)
+                validated[device] = mac
+            targets.update(validated)
+        except (ValueError, UnknownDeviceError):
+            message = f"Invalid {source}. Expected an object mapping device IDs to MAC addresses."
+            if strict:
+                raise ValueError(message) from None
+            logger.warning(message)
+
+    config = local_devices()
+    lan_devices = config.get("lan_devices", [])
+    if isinstance(lan_devices, list):
+        for lan in lan_devices:
+            if isinstance(lan, dict) and lan.get("mac"):
+                if isinstance(lan.get("id"), str):
+                    merge({lan["id"]: lan["mac"]}, "devices.local.json lan_devices")
+                else:
+                    logger.warning("Invalid devices.local.json lan_devices entry without a device ID")
+    else:
+        logger.warning("Invalid devices.local.json lan_devices; expected an array")
+    merge(config.get("WOL_ALLOWLIST_JSON", {}), "devices.local.json WOL_ALLOWLIST_JSON")
+    for name in ("WOL_ALLOWLIST_JSON", "WOL_DEVICES_JSON"):
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            merge(parsed, name, strict=name == "WOL_ALLOWLIST_JSON")
+    return targets

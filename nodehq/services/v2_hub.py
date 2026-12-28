@@ -1,0 +1,920 @@
+"""NodeHQ service adapters."""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import tempfile
+import threading
+
+import math
+import ctypes
+import os
+import sys
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+from nodehq import __version__
+from nodehq.services.tailscale import read_status, tailscale_cli
+from nodehq.config import Settings, llm_endpoint as _llama_host_port
+from nodehq.security import PathTraversalError
+from nodehq.services.demo_models import DEMO_MODELS
+from nodehq.services.v2_services import (
+    STAGING_DIR_NAME,
+    TRASH_DIR_NAME,
+    ChunkedUploadManager,
+    inspect_render_progress,
+    send_wol,
+)
+
+MAX_CLIPBOARD_BYTES = 100 * 1024
+ALLOWED_INPUT_EVENTS = {"move", "click", "right_click", "scroll"}
+
+def verify_internal_dir_not_symlink_escape(root: Path, dirname: str) -> None:
+    """Ensure .nodehq_staging / .nodehq_trash is not a symlink outside root."""
+    root_real = os.path.realpath(str(root))
+    target = Path(root_real) / dirname
+    if target.is_symlink():
+        raise PathTraversalError(f"Internal directory '{dirname}' must not be a symlink")
+    if target.exists():
+        resolved = os.path.realpath(str(target))
+        if os.path.commonpath([root_real, resolved]) != root_real:
+            raise PathTraversalError(f"Internal directory '{dirname}' escapes root")
+
+
+
+class SpeedtestBusyError(RuntimeError):
+    """A speed test is already running."""
+
+
+class ScreenRateLimitError(ValueError):
+    """The host input budget has been exhausted."""
+
+
+class SpeedtestUnavailableError(RuntimeError):
+    """Live speed test could not reach llama-server; never replaced with simulated numbers."""
+
+
+# --- macOS pointer injection (stdlib ctypes -> CoreGraphics; no extra packages) ---
+_CG_FRAMEWORK = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+_CF_FRAMEWORK = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+_kCGHIDEventTap = 0
+_kCGEventLeftMouseDown, _kCGEventLeftMouseUp = 1, 2
+_kCGEventRightMouseDown, _kCGEventRightMouseUp = 3, 4
+_kCGEventMouseMoved = 5
+_kCGMouseButtonLeft, _kCGMouseButtonRight = 0, 1
+_kCGScrollEventUnitPixel = 0
+_POINTER_GAIN = 1.5
+
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _CGSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+
+def _load_coregraphics() -> tuple[Any, Any]:
+    cg = ctypes.CDLL(_CG_FRAMEWORK)
+    cf = ctypes.CDLL(_CF_FRAMEWORK)
+    cg.CGEventCreate.argtypes = [ctypes.c_void_p]
+    cg.CGEventCreate.restype = ctypes.c_void_p
+    cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+    cg.CGEventGetLocation.restype = _CGPoint
+    cg.CGMainDisplayID.argtypes = []
+    cg.CGMainDisplayID.restype = ctypes.c_uint32
+    cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+    cg.CGDisplayBounds.restype = _CGRect
+    cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, _CGPoint, ctypes.c_uint32]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateScrollWheelEvent.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32,
+    ]
+    cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CGEventPost.restype = None
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
+    return cg, cf
+
+
+def _cursor_location(cg: Any, cf: Any) -> _CGPoint:
+    probe = cg.CGEventCreate(None)
+    if not probe:
+        raise RuntimeError("CGEventCreate failed")
+    try:
+        return cg.CGEventGetLocation(probe)
+    finally:
+        cf.CFRelease(probe)
+
+
+def _post_mouse(cg: Any, cf: Any, etype: int, point: _CGPoint, button: int) -> None:
+    ev = cg.CGEventCreateMouseEvent(None, etype, point, button)
+    if not ev:
+        raise RuntimeError("CGEventCreateMouseEvent failed")
+    try:
+        cg.CGEventPost(_kCGHIDEventTap, ev)
+    finally:
+        cf.CFRelease(ev)
+
+
+def apply_macos_pointer_event(event: dict[str, Any]) -> bool:
+    """Move/click/scroll the real macOS cursor for a validated trackpad event.
+
+    Returns True when the event was posted. Never raises: on non-macOS hosts, or when
+    macOS Accessibility permission blocks event posting, it returns False.
+    """
+    if sys.platform != "darwin":
+        return False
+    etype = event.get("type")
+    if etype not in {"move", "click", "right_click", "scroll"}:
+        return False
+    try:
+        cg, cf = _load_coregraphics()
+        preflight = getattr(cg, "CGPreflightPostEventAccess", None)
+        if preflight is not None:
+            preflight.argtypes = []
+            preflight.restype = ctypes.c_bool
+            if not preflight():
+                return False
+        if etype == "move":
+            cur = _cursor_location(cg, cf)
+            bounds = cg.CGDisplayBounds(cg.CGMainDisplayID())
+            min_x, min_y = bounds.origin.x, bounds.origin.y
+            max_x = min_x + max(0.0, bounds.size.width - 1.0)
+            max_y = min_y + max(0.0, bounds.size.height - 1.0)
+            nx = min(max(cur.x + float(event.get("dx", 0)) * _POINTER_GAIN, min_x), max_x)
+            ny = min(max(cur.y + float(event.get("dy", 0)) * _POINTER_GAIN, min_y), max_y)
+            _post_mouse(cg, cf, _kCGEventMouseMoved, _CGPoint(nx, ny), _kCGMouseButtonLeft)
+        elif etype in {"click", "right_click"}:
+            cur = _cursor_location(cg, cf)
+            if etype == "click":
+                down, up, button = _kCGEventLeftMouseDown, _kCGEventLeftMouseUp, _kCGMouseButtonLeft
+            else:
+                down, up, button = _kCGEventRightMouseDown, _kCGEventRightMouseUp, _kCGMouseButtonRight
+            _post_mouse(cg, cf, down, cur, button)
+            _post_mouse(cg, cf, up, cur, button)
+        else:  # scroll
+            # CGEventCreateScrollWheelEvent is variadic, which ctypes cannot call reliably on
+            # arm64 macOS; CGEventCreateScrollWheelEvent2 is the fixed-argument equivalent.
+            try:
+                scroll2 = cg.CGEventCreateScrollWheelEvent2
+            except AttributeError:
+                scroll2 = None
+            if scroll2 is not None:
+                scroll2.argtypes = [
+                    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                    ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                ]
+                scroll2.restype = ctypes.c_void_p
+                ev = scroll2(
+                    None, _kCGScrollEventUnitPixel, 2,
+                    int(float(event.get("dy", 0))), int(float(event.get("dx", 0))), 0,
+                )
+            else:
+                ev = cg.CGEventCreateScrollWheelEvent(
+                    None, _kCGScrollEventUnitPixel, 2,
+                    int(float(event.get("dy", 0))), int(float(event.get("dx", 0))),
+                )
+            if not ev:
+                raise RuntimeError("CGEventCreateScrollWheelEvent failed")
+            try:
+                cg.CGEventPost(_kCGHIDEventTap, ev)
+            finally:
+                cf.CFRelease(ev)
+        return True
+    except Exception:
+        return False
+
+
+class NodeHQV2Manager:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.llm_base = settings.llama_server_url.partition("?")[0].partition("#")[0].rstrip("/")
+        self.active_model_id: str = "demo-model-a"
+        self._clipboards = {False: deque(maxlen=5), True: deque(maxlen=5)}
+        self._state_lock = threading.Lock()
+        self._input_times: deque[float] = deque()
+        self._speed_lock = threading.Lock()
+        self._ping_lock = threading.Lock()
+        self._ping_hist: dict[str, Any] = {}
+        self._ping_last: dict[str, float] = {}
+        self._ping_running = False
+        self._demo_share: tempfile.TemporaryDirectory | None = None
+        self._uploads: dict[bool, ChunkedUploadManager] = {}
+
+    def file_root(self, demo: bool) -> Path:
+        if not demo:
+            return self.settings.file_browser_root
+        with self._state_lock:
+            if self._demo_share is None:
+                self._demo_share = tempfile.TemporaryDirectory(prefix="nodehq-demo-")
+                (Path(self._demo_share.name) / "Welcome.txt").write_text("Welcome to the demo share.\n", encoding="utf-8")
+            return Path(self._demo_share.name)
+
+    def uploads(self, demo: bool) -> ChunkedUploadManager:
+        root = self.file_root(demo)
+        verify_internal_dir_not_symlink_escape(root, STAGING_DIR_NAME)
+        verify_internal_dir_not_symlink_escape(root, TRASH_DIR_NAME)
+        with self._state_lock:
+            if demo not in self._uploads:
+                root.mkdir(parents=True, exist_ok=True)
+                self._uploads[demo] = ChunkedUploadManager(root)
+            return self._uploads[demo]
+
+    # --- Tap-to-Sync Clipboard ---
+    def get_clipboard(self, demo: bool) -> dict[str, Any]:
+        with self._state_lock:
+            items = list(self._clipboards[demo])
+        return {
+            "latest": items[0] if items else None,
+            "history": items,
+            "max_bytes": MAX_CLIPBOARD_BYTES,
+        }
+
+    def push_clipboard(self, text: str, source_device: str = "Browser", *, demo: bool) -> dict[str, Any]:
+        raw_bytes = text.encode("utf-8")
+        if len(raw_bytes) > MAX_CLIPBOARD_BYTES:
+            raise ValueError(f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES} byte limit")
+        entry = {
+            "text": text,
+            "bytes": len(raw_bytes),
+            "source_device": source_device.strip()[:48] or "Browser",
+            "updated_at": round(time.time(), 2),
+        }
+        with self._state_lock:
+            self._clipboards[demo].appendleft(entry)
+        return entry
+
+    # --- Constellation Topology ---
+    def get_topology(self, demo: bool = False) -> dict[str, Any]:
+        if not demo:
+            return self._live_topology()
+        t = time.time()
+
+        def _spark(base: float, amp: float, phase: float) -> list[float]:
+            return [round(max(0.4, base + amp * math.sin((t - (19 - i) * 1.2) / 3.0 + phase)), 1) for i in range(20)]
+
+        nodes = [
+            {"id": "workstation", "image": "/static/devices/mac-studio.png", "label": "Workstation", "sub": "Desktop Mac · Host", "x": 400, "y": 205, "status": "online", "is_hub": True},
+            {"id": "windows-pc", "image": "/static/devices/windows-pc.png", "label": "Windows PC", "sub": "Windows 11", "x": 670, "y": 130, "status": "online", "is_hub": False},
+            {"id": "iphone", "image": "/static/devices/iphone.png", "label": "iPhone", "sub": "iOS · Mobile", "x": 135, "y": 125, "status": "online", "is_hub": False},
+            {"id": "ipad", "image": "/static/devices/ipad.png", "label": "iPad", "sub": "Desk Display", "x": 140, "y": 300, "status": "idle", "is_hub": False},
+            {"id": "mini-pc", "image": "/static/devices/mini-pc.png", "label": "Linux Mini PC", "sub": "Linux Build Server", "x": 665, "y": 300, "status": "online", "is_hub": False},
+            {"id": "gaming-pc", "image": "/static/devices/gaming-pc.png", "label": "Gaming PC", "sub": "Not joined", "x": 400, "y": 365, "status": "not_joined", "is_hub": False},
+        ]
+
+        links = [
+            {
+                "from": "workstation",
+                "to": "windows-pc",
+                "transport": "DIRECT",
+                "relay": None,
+                "latency_ms": round(2.4 + 0.4 * abs(math.sin(t / 4.0)), 1),
+                "sparkline": _spark(2.4, 0.5, 0.2),
+            },
+            {
+                "from": "workstation",
+                "to": "iphone",
+                "transport": "DIRECT",
+                "relay": None,
+                "latency_ms": round(17.8 + 2.1 * abs(math.cos(t / 5.0)), 1),
+                "sparkline": _spark(18.0, 2.2, 1.1),
+            },
+            {
+                "from": "workstation",
+                "to": "ipad",
+                "transport": "DIRECT",
+                "relay": None,
+                "latency_ms": round(23.5 + 1.6 * abs(math.sin(t / 6.0)), 1),
+                "sparkline": _spark(23.8, 1.8, 2.0),
+            },
+            {
+                "from": "workstation",
+                "to": "mini-pc",
+                "transport": "DERP",
+                "relay": "nyc",
+                "latency_ms": round(31.2 + 3.4 * abs(math.cos(t / 4.5)), 1),
+                "sparkline": _spark(31.5, 3.2, 0.7),
+            },
+        ]
+        return {
+            "mode": "demo" if demo else "live",
+            "telemetry_label": "Demo" if demo else "Live",
+            "updated_at": round(t, 2),
+            "nodes": nodes,
+            "links": links,
+        }
+
+    # --- Live topology: real tailscale status + real measured pings (no simulated waves) ---
+    def _tailscale_status_json(self) -> dict[str, Any] | None:
+        return read_status()
+
+    def _ping_once(self, ip: str) -> tuple[float | None, str | None]:
+        """One real tailscale ping. Returns (rtt_ms, 'direct'|'derp'|None)."""
+        if not isinstance(ip, str) or len(ip) > 253:
+            return None, None
+        if ":" in ip:
+            try:
+                ipaddress.IPv6Address(ip)
+            except ValueError:
+                return None, None
+            if "%" in ip:
+                return None, None
+        elif not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9.])?", ip):
+            return None, None
+        import subprocess
+        try:
+            proc = subprocess.run(
+                [tailscale_cli(), "ping", "-c", "1", "--timeout=2s", ip],
+                shell=False, capture_output=True, text=True, timeout=4, check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return None, None
+        out = (proc.stdout or "") + (proc.stderr or "")
+        m = re.search(r"pong from .*? via (.+?) in ([0-9.]+)\s*(ms|s)", out)
+        if not m:
+            return None, None
+        rtt = float(m.group(2)) * (1000.0 if m.group(3) == "s" else 1.0)
+        via = m.group(1)
+        return round(rtt, 1), ("derp" if via.upper().startswith("DERP") else "direct")
+
+    def _schedule_pings(self, targets: dict[str, str]) -> None:
+        import threading
+        now = time.time()
+        with self._ping_lock:
+            if self._ping_running:
+                return
+            due = {k: ip for k, ip in targets.items() if now - self._ping_last.get(k, 0) >= 5.0}
+            if not due:
+                return
+            self._ping_running = True
+
+        def _work() -> None:
+            try:
+                for key, ip in due.items():
+                    rtt, _ = self._ping_once(ip)
+                    with self._ping_lock:
+                        self._ping_last[key] = time.time()
+                        if rtt is not None:
+                            self._ping_hist.setdefault(key, deque(maxlen=20)).append(rtt)
+                        else:
+                            self._ping_hist.pop(key, None)
+            finally:
+                with self._ping_lock:
+                    self._ping_running = False
+
+        threading.Thread(target=_work, name="nodehq-ping", daemon=True).start()
+
+    def _live_topology(self) -> dict[str, Any]:
+        import math as _math
+        from nodehq.services.fleet import parse_tailscale_status, peer_transport
+
+        t = time.time()
+        raw = self._tailscale_status_json()
+        if raw is None:
+            return {
+                "mode": "live",
+                "telemetry_label": "Live",
+                "updated_at": round(t, 2),
+                "notice": "tailscale CLI unavailable on this host — no live topology",
+                "nodes": [],
+                "links": [],
+            }
+
+        fleet = parse_tailscale_status(raw, wol_allowlist=self.settings.wol_allowlist)
+        raw_nodes: dict[str, dict[str, Any]] = {}
+        self_raw = raw.get("Self") if isinstance(raw.get("Self"), dict) else None
+        if self_raw:
+            raw_nodes[str(self_raw.get("ID") or "").lower()] = self_raw
+        for peer in (raw.get("Peer") or {}).values():
+            if isinstance(peer, dict):
+                raw_nodes[str(peer.get("ID") or "").lower()] = peer
+
+        devices = list(fleet.get("devices") or [])
+        hub = next((d for d in devices if d.get("is_self")), None)
+        others = [d for d in devices if d is not hub]
+
+        nodes = []
+        if hub:
+            nodes.append({
+                "id": hub["id"], "label": hub["name"], "sub": hub.get("role") or "Host",
+                "image": hub.get("image") or "/static/devices/mac-studio.png",
+                "x": 400, "y": 205, "status": hub.get("status"), "is_hub": True,
+            })
+        n = max(1, len(others))
+        for i, d in enumerate(others):
+            ang = -_math.pi / 2 + (2 * _math.pi * i / n) + (_math.pi / n if n > 1 else 0)
+            # spread around the hub, keep inside the 800x440 viewBox
+            x = 400 + 265 * _math.cos(ang)
+            y = 215 + 140 * _math.sin(ang)
+            nodes.append({
+                "id": d["id"], "label": d["name"], "image": d.get("image") or "/static/devices/mini-pc.png",
+                "sub": d.get("status_label") or d.get("status") or "",
+                "x": round(max(70, min(730, x))), "y": round(max(50, min(380, y))),
+                "status": d.get("status"), "is_hub": False,
+            })
+
+        targets: dict[str, str] = {}
+        for d in others:
+            rn = raw_nodes.get(str(d["id"]).lower())
+            ip = (d.get("ip") or "").strip()
+            if rn is not None and ip and ip != "—" and d.get("status") != "not_joined":
+                targets[d["id"]] = ip
+        self._schedule_pings(targets)
+
+        links = []
+        if hub:
+            for d in others:
+                rn = raw_nodes.get(str(d["id"]).lower())
+                if rn is None or d.get("status") == "not_joined":
+                    continue
+                with self._ping_lock:
+                    hist = list(self._ping_hist.get(d["id"], []))
+                    measured_at = self._ping_last.get(d["id"])
+                transport, relay_label = peer_transport(rn)
+                ping_status = "ok" if hist else ("failed" if measured_at else "no_ping_yet")
+                if hist and measured_at is not None and t - measured_at > 30:
+                    ping_status = "stale"
+                links.append({
+                    "from": hub["id"],
+                    "to": d["id"],
+                    "transport": transport,
+                    "relay": relay_label,
+                    "latency_ms": hist[-1] if ping_status == "ok" else None,
+                    "ping_status": ping_status,
+                    "ping_updated_at": measured_at,
+                    "sparkline": hist,
+                })
+        return {
+            "mode": "live",
+            "telemetry_label": "Live",
+            "updated_at": round(t, 2),
+            "nodes": nodes,
+            "links": links,
+        }
+
+
+    # --- Model Switcher & Generation Throughput Test ---
+    def demo_model(self) -> dict[str, Any]:
+        return next(m for m in DEMO_MODELS if m["id"] == self.active_model_id)
+
+    def get_models(self, demo: bool = False) -> dict[str, Any]:
+        return {
+            "switch_supported": demo,
+            "active_model_id": self.active_model_id if demo else None,
+            "models": DEMO_MODELS if demo else [],
+        }
+
+    def switch_model(self, model_id: str, demo: bool = False) -> dict[str, Any]:
+        if not demo:
+            return {"ok": False, "message": "Model switching is available only in demo mode"}
+        match = next((m for m in DEMO_MODELS if m["id"] == model_id), None)
+        if not match:
+            raise ValueError(f"Model '{model_id}' is not on the server allowlist")
+        self.active_model_id = match["id"]
+        return {
+            "ok": True,
+            "mode": "demo" if demo else "live",
+            "active_model": match,
+            "message": f"Switched to {match['label']}" + (" (Demo)" if demo else ""),
+        }
+
+    def run_speedtest(self, demo: bool = False) -> dict[str, Any]:
+        if not self._speed_lock.acquire(blocking=False):
+            raise SpeedtestBusyError("A speed test is already running")
+        try:
+            return self._demo_speedtest() if demo else self._live_speedtest()
+        finally:
+            self._speed_lock.release()
+
+    def _demo_speedtest(self) -> dict[str, Any]:
+        active = self.demo_model()
+        base = float(active["est_tps"])
+        t = time.time()
+        samples = [
+            {"sec": i + 1, "tps": round(base + 1.9 * math.sin((i + t) / 2.2) + 0.6 * math.cos(i), 1)}
+            for i in range(10)
+        ]
+        tps_vals = [s["tps"] for s in samples]
+        return {
+            "ok": True,
+            "mode": "demo",
+            "telemetry_label": "Demo",
+            "model": active["name"],
+            "duration_sec": 10,
+            "avg_tps": round(sum(tps_vals) / len(tps_vals), 1),
+            "peak_tps": round(max(tps_vals), 1),
+            "prompt_tps": round(488.4 + 14.0 * math.sin(t), 1),
+            "draft_accept_pct": 80.4 if active["id"] == "demo-model-a" else None,
+            "tokens_generated": int(round(sum(tps_vals))),
+            "samples": samples,
+            "completed_at": round(t, 2),
+        }
+
+
+    def _live_speedtest(self) -> dict[str, Any]:
+        base = self.llm_base
+        if not base:
+            raise SpeedtestUnavailableError("No local AI endpoint configured (set LOCAL_LLM_URL); no speed test recorded")
+        try:
+            return self._live_speedtest_llamacpp()
+        except SpeedtestUnavailableError as llama_exc:
+            result = self._live_speedtest_ollama(base)
+            if result is not None:
+                return result
+            raise llama_exc
+
+    def _live_speedtest_ollama(self, base: str) -> dict[str, Any] | None:
+        """Measure a real Ollama generation via /api/generate. Returns None if this is not an Ollama endpoint."""
+        import httpx
+
+        try:
+            probe = httpx.get(base + "/api/tags", timeout=3.0)
+        except (httpx.HTTPError, OSError):
+            return None
+        if probe.status_code != 200:
+            return None
+        try:
+            models = [m for m in (probe.json().get("models") or []) if isinstance(m, dict)]
+        except ValueError:
+            models = []
+        model = str(models[0].get("name") or "") if models else ""
+        try:
+            ps = httpx.get(base + "/api/ps", timeout=3.0)
+            running = [m for m in (ps.json().get("models") or []) if isinstance(m, dict)] if ps.status_code == 200 else []
+            if running:
+                model = str(running[0].get("name") or model)
+        except Exception:
+            pass
+        if not model:
+            raise SpeedtestUnavailableError("Ollama has no installed models; no speed test recorded")
+
+        started = time.perf_counter()
+        final: dict[str, Any] = {}
+        try:
+            with httpx.Client(timeout=httpx.Timeout(120.0, connect=3.0)) as client:
+                with client.stream(
+                    "POST",
+                    base + "/api/generate",
+                    json={
+                        "model": model,
+                        "prompt": "Write a concise paragraph explaining why local AI models are useful.",
+                        "stream": True,
+                        "options": {"num_predict": 200},
+                    },
+                ) as resp:
+                    if resp.status_code >= 400:
+                        resp.read()
+                        raise SpeedtestUnavailableError(
+                            f"Ollama at {_llama_host_port(base)} returned HTTP {resp.status_code}; no speed test recorded"
+                        )
+                    import json as _json
+                    for line in resp.iter_lines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = _json.loads(line)
+                        except _json.JSONDecodeError:
+                            continue
+                        if obj.get("done"):
+                            final = obj
+        except SpeedtestUnavailableError:
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            raise SpeedtestUnavailableError(
+                f"Ollama at {_llama_host_port(base)} is unreachable ({exc.__class__.__name__}); no speed test recorded"
+            ) from exc
+
+        finished = time.perf_counter()
+        eval_count = int(final.get("eval_count") or 0)
+        eval_ns = int(final.get("eval_duration") or 0)
+        if eval_count <= 0:
+            raise SpeedtestUnavailableError(
+                f"Ollama at {_llama_host_port(base)} returned no generated tokens; no speed test recorded"
+            )
+        gen_tps = eval_count / (eval_ns / 1e9) if eval_ns > 0 else eval_count / max(1e-3, finished - started)
+        prompt_n = int(final.get("prompt_eval_count") or 0)
+        prompt_ns = int(final.get("prompt_eval_duration") or 0)
+        prompt_tps = prompt_n / (prompt_ns / 1e9) if prompt_ns > 0 and prompt_n > 0 else None
+
+        return {
+            "ok": True,
+            "mode": "live",
+            "telemetry_label": "Live",
+            "source": "ollama " + _llama_host_port(base),
+            "backend": "ollama",
+            "model": model,
+            "duration_sec": round(finished - started, 2),
+            "avg_tps": round(gen_tps, 1),
+            "peak_tps": None,
+            "measured_wall_tps": round(eval_count / max(1e-3, finished - started), 1),
+            "prompt_tps": round(prompt_tps, 1) if prompt_tps is not None else None,
+            "prompt_tokens": prompt_n,
+            "draft_accept_pct": None,
+            "tokens_generated": eval_count,
+            "samples": [],
+            "completed_at": round(time.time(), 2),
+        }
+
+    def _live_speedtest_llamacpp(self) -> dict[str, Any]:
+        """Run a real completion against the configured llama-server and measure it.
+
+        Never returns simulated numbers: raises SpeedtestUnavailableError when the
+        local llama-server cannot be reached or returns no generated tokens.
+        """
+        import httpx
+        import json as _json
+
+        base = self.llm_base
+        prompt = "Write a concise paragraph explaining how a weather forecast is made."
+        n_predict = 300
+        timeout = httpx.Timeout(15.0, connect=3.0)
+        started = time.perf_counter()
+        chunk_events: list[tuple[float, int]] = []
+        final: dict[str, Any] = {}
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                with client.stream(
+                    "POST",
+                    base + "/completion",
+                    json={
+                        "prompt": prompt,
+                        "n_predict": n_predict,
+                        "stream": True,
+                        "cache_prompt": False,
+                        "temperature": 0.7,
+                    },
+                ) as resp:
+                    if resp.status_code >= 400:
+                        resp.read()
+                        raise SpeedtestUnavailableError(
+                            f"llama-server at {_llama_host_port(base)} returned HTTP {resp.status_code}"
+                        )
+                    for line in resp.iter_lines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        if line.startswith("data:"):
+                            line = line[5:].strip()
+                        try:
+                            obj = _json.loads(line)
+                        except _json.JSONDecodeError:
+                            continue
+                        now = time.perf_counter()
+                        content = obj.get("content") or ""
+                        if content:
+                            if isinstance(obj.get("tokens_predicted"), int):
+                                chunk_events.append((now, obj["tokens_predicted"]))
+                        if obj.get("stop"):
+                            final = obj
+        except SpeedtestUnavailableError:
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            raise SpeedtestUnavailableError(
+                f"llama-server at {_llama_host_port(base)} is unreachable ({exc.__class__.__name__}); no speed test recorded"
+            ) from exc
+
+        finished = time.perf_counter()
+        timings = final.get("timings") if isinstance(final.get("timings"), dict) else {}
+        predicted_n = int(timings.get("predicted_n") or final.get("tokens_predicted") or (chunk_events[-1][1] if chunk_events else 0))
+        if predicted_n <= 0:
+            raise SpeedtestUnavailableError(
+                f"llama-server at {_llama_host_port(base)} returned no generated tokens; no speed test recorded"
+            )
+        gen_elapsed = max(1e-3, finished - started)
+        measured_tps = predicted_n / gen_elapsed
+        gen_tps = float(timings.get("predicted_per_second") or measured_tps)
+        prompt_tps = timings.get("prompt_per_second")
+        prompt_n = int(timings.get("prompt_n") or 0)
+
+        # Bucket only token counts reported by llama.cpp. Text chunks can contain
+        # arbitrary numbers of tokens, so an aggregate timing alone has no peak.
+        buckets: dict[int, int] = {}
+        previous = 0
+        for timestamp, count in chunk_events:
+            if count < previous:
+                buckets.clear()
+                break
+            second = int(timestamp - started) + 1
+            buckets[second] = buckets.get(second, 0) + count - previous
+            previous = count
+        samples = [{"sec": k, "tps": v} for k, v in sorted(buckets.items())] if previous == predicted_n else []
+
+        draft_n = int(timings.get("draft_n") or 0)
+        draft_acc = int(timings.get("draft_n_accepted") or 0)
+        draft_pct = round(draft_acc / draft_n * 100.0, 1) if draft_n > 0 else None
+        model_name = str(final.get("model") or "")
+        if not model_name:
+            try:
+                props = httpx.get(base + "/props", timeout=3.0).json()
+                model_name = Path(str(props.get("model_path") or props.get("model_alias") or "")).name
+            except Exception:
+                model_name = ""
+        tps_vals = [x["tps"] for x in samples]
+        return {
+            "ok": True,
+            "mode": "live",
+            "telemetry_label": "Live",
+            "source": "llama-server " + _llama_host_port(base),
+            "backend": "llama.cpp",
+            "model": model_name or "llama-server model",
+            "duration_sec": round(finished - started, 2),
+            "avg_tps": round(gen_tps, 1),
+            "peak_tps": max(tps_vals, default=None),
+            "measured_wall_tps": round(measured_tps, 1),
+            "prompt_tps": round(float(prompt_tps), 1) if prompt_tps is not None else None,
+            "prompt_tokens": prompt_n,
+            "draft_accept_pct": draft_pct,
+            "tokens_generated": predicted_n,
+            "samples": samples,
+            "completed_at": round(time.time(), 2),
+        }
+
+    # --- Allowlisted Services & Blender Render Monitor ---
+    def get_blender_status(self, demo: bool = False) -> dict[str, Any]:
+        if demo:
+            t = time.time()
+            total = 120
+            done = 48 + (int(t) % 12)
+            pct = round((done / total) * 100.0, 1)
+            sec_per_frame = 14.2
+            eta_sec = int(round((total - done) * sec_per_frame))
+            return {
+                "mode": "demo",
+                "telemetry_label": "Demo",
+                "project": "Demo Scene",
+                "status": "rendering",
+                "frames_done": done,
+                "frames_total": total,
+                "percent": pct,
+                "last_frame_sec": sec_per_frame,
+                "eta_seconds": eta_sec,
+                "eta_human": f"{eta_sec // 60}m {eta_sec % 60}s",
+            }
+
+        if self.settings.blender_render_dir is None:
+            return {
+                "mode": "live",
+                "telemetry_label": "Live",
+                "project": "No render configured",
+                "status": "idle",
+                "frames_done": 0,
+                "frames_total": 0,
+                "percent": 0.0,
+                "last_frame_sec": None,
+                "eta_seconds": None,
+                "eta_human": "—",
+            }
+
+        # Use strictly server-configured dir/log path from env vars
+        prog = inspect_render_progress(
+            frames_dir=str(self.settings.blender_render_dir),
+            total_frames=self.settings.blender_total_frames,
+            log_file=str(self.settings.blender_log_path) if self.settings.blender_log_path else None,
+        )
+        eta_sec = prog.get("eta_seconds")
+        eta_human = f"{int(eta_sec) // 60}m {int(eta_sec) % 60}s" if isinstance(eta_sec, (int, float)) else "—"
+        return {
+            "mode": "live",
+            "telemetry_label": "Live",
+            "project": self.settings.blender_render_dir.name,
+            "status": prog.get("status", "idle"),
+            "frames_done": prog.get("frames_done", 0),
+            "frames_total": prog.get("frames_total", self.settings.blender_total_frames),
+            "percent": prog.get("percent", 0.0),
+            "last_frame_sec": prog.get("avg_seconds_per_frame"),
+            "eta_seconds": eta_sec,
+            "eta_human": eta_human,
+        }
+
+    def _probe_http_ok(self, url: str) -> bool:
+        import httpx
+        try:
+            return httpx.get(url, timeout=2.0).is_success
+        except Exception:
+            return False
+
+    def get_services(self, demo: bool = False) -> dict[str, Any]:
+        blender = self.get_blender_status(demo=demo)
+        if demo:
+            local_ai_status = "running"
+        else:
+            if not self.settings.llama_server_url.strip():
+                local_ai_status = "not configured"
+            else:
+                _base = self.llm_base
+                local_ai_status = "running" if (self._probe_http_ok(_base + "/health") or self._probe_http_ok(_base + "/api/tags")) else "unreachable"
+        llm_label = "Local AI" if demo else self.settings.local_llm_label
+        services = [
+            {
+                "id": "local-ai",
+                "name": f"{llm_label} (llama.cpp / Ollama)",
+                "status": local_ai_status,
+                "metric": "40.2 tok/s · demo" if demo else (_llama_host_port(self.settings.llama_server_url) if self.settings.llama_server_url.strip() else "Set LOCAL_LLM_URL"),
+                "actions": ["restart", "health"] if demo else ["health"],
+            }
+        ]
+        if demo:
+            services.append({
+                "id": "web-app",
+                "name": "Local Web App",
+                "status": "running",
+                "metric": "Local HTTPS · Ready",
+                "actions": ["restart", "health"],
+            })
+        if demo or self.settings.blender_render_dir is not None:
+            services.append({
+                "id": "blender-render",
+                "name": f"Blender · {blender['project']}",
+                "status": blender["status"],
+                "metric": f"{blender['frames_done']}/{blender['frames_total']} ({blender['percent']}%) · ETA {blender['eta_human']}",
+                "actions": ["health"],
+            })
+        services.append({
+            "id": "nodehq",
+            "name": "NodeHQ Server",
+            "status": "running",
+            "metric": f"v{__version__}" if demo else f"v{__version__} · {self.settings.host}",
+            "actions": ["health"],
+        })
+        return {"mode": "demo" if demo else "live", "blender": blender, "services": services}
+
+    def trigger_service_action(self, service_id: str, action: str, demo: bool = False) -> dict[str, Any]:
+        if service_id not in {"blender-render", "nodehq", "local-ai", "web-app"}:
+            raise ValueError("Unknown service")
+        if action not in {"health", "restart"}:
+            raise ValueError("Unknown service action")
+        if action == "restart":
+            if not demo:
+                return {"ok": False, "message": "Host service restart is unsupported in live mode"}
+            if service_id in {"blender-render", "nodehq"}:
+                raise ValueError("Restart unavailable for this service")
+        service = next((s for s in self.get_services(demo)["services"] if s["id"] == service_id), None)
+        if service is None:
+            raise ValueError("Unknown service")
+        return {"ok": True, "service_id": service_id, "status": service["status"],
+                "action": action, "mode": "demo" if demo else "live",
+                "message": "Simulated restart" if action == "restart" else service["status"]}
+
+    def wake_device(self, device_id: str, demo: bool = False) -> dict[str, Any]:
+        if demo:
+            allowlist = {"windows-pc": "02:00:00:00:00:12"}
+        else:
+            allowlist = dict(self.settings.wol_allowlist)
+
+        sent_packets: list[bytes] = []
+
+        def _dry_run_sender(packet: bytes, _addr: tuple[str, int]) -> None:
+            sent_packets.append(packet)
+
+        sender = _dry_run_sender if demo else None
+        result = send_wol(device_id=device_id, allowlist=allowlist, sender=sender)
+        return {
+            "ok": True,
+            "mode": "demo" if demo else "live",
+            "device_id": device_id,
+            "packet_bytes": len(sent_packets[0]) if sent_packets else 102,
+            "detail": result,
+            "message": f"Magic packet dispatched to {device_id}" + (" (Demo dry-run)" if demo else ""),
+        }
+
+    # --- Screen Touch Trackpad Input Bridge ---
+    def handle_screen_input(self, payload: dict[str, Any], *, demo: bool) -> dict[str, Any]:
+        kind = payload.get("type")
+        event_type = kind if isinstance(kind, str) and kind in ALLOWED_INPUT_EVENTS else "invalid"
+        if not demo and (self.settings.allow_no_auth or not self.settings.screen_control_enabled):
+            raise PermissionError("Enable live screen control with NODEHQ_ENABLE_SCREEN_CONTROL=1")
+        with self._state_lock:
+            now = time.monotonic()
+            while self._input_times and self._input_times[0] <= now - 1:
+                self._input_times.popleft()
+            if len(self._input_times) >= 30:
+                raise ScreenRateLimitError("Screen input rate limit exceeded")
+            self._input_times.append(now)
+
+        if event_type == "invalid":
+            raise ValueError("Unsupported screen input event")
+        event = {"type": kind}
+        if kind in {"move", "scroll"}:
+            for axis in ("dx", "dy"):
+                value = payload.get(axis, 0)
+                if type(value) not in {int, float} or not -2000 <= value <= 2000:
+                    raise ValueError("Pointer delta out of bounds")
+                event[axis] = round(value, 1)
+        try:
+            applied = not demo and apply_macos_pointer_event(event)
+        except OSError:
+            applied = False
+        message = f"Simulated {kind}" if demo else (
+            f"Posted {kind}" if applied else f"Could not post {kind}. Check macOS Accessibility permission."
+        )
+        return {"ok": demo or applied, "applied": applied, "event": event, "message": message}
