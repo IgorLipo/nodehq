@@ -545,16 +545,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> Response:
-        svg = (
-            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>"
-            "<rect width='24' height='24' rx='6' fill='#0A84FF'/>"
-            "<g fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>"
-            "<polygon points='12 4 4 8 12 12 20 8 12 4'/>"
-            "<polyline points='4 12 12 16 20 12'/>"
-            "<polyline points='4 16 12 20 20 16'/>"
-            "</g></svg>"
-        )
-        return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+        icon_path = STATIC_DIR / "icon-192.png"
+        if icon_path.exists():
+            return Response(content=icon_path.read_bytes(), media_type="image/png",
+                            headers={"Cache-Control": "public, max-age=86400"})
+        return Response(status_code=404)
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
