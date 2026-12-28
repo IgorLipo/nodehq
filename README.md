@@ -6,6 +6,23 @@ A self-hosted Tailscale fleet dashboard, Local AI telemetry monitor, and Add-to-
 
 ## Quick Start (30 seconds)
 
+Try it instantly with [uvx](https://docs.astral.sh/uv/), no clone required:
+
+```sh
+uvx --from git+https://github.com/tylerscott-scott/nodehq nodehq init
+uvx --from git+https://github.com/tylerscott-scott/nodehq nodehq
+```
+
+Or install the `nodehq` command with [pipx](https://pipx.pypa.io/):
+
+```sh
+pipx install git+https://github.com/tylerscott-scott/nodehq
+nodehq init
+nodehq
+```
+
+Or install from a clone:
+
 ```sh
 git clone https://github.com/tylerscott-scott/nodehq
 cd nodehq
@@ -37,6 +54,20 @@ NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq
 ```
 
 Open `http://127.0.0.1:8840/`. The preview supplies simulated devices, a temporary file share and a sandbox terminal. No-auth requires `NODEHQ_DEMO=1`. It accepts a loopback peer and a Host of `localhost`, `127.0.0.1` or `[::1]`, optionally with a port. Tailscale identity, Funnel and forwarded headers are rejected, even from a loopback connection. Live screen capture, pointer control and tmux are unavailable in this mode. Stop the preview with Ctrl+C before starting the live dashboard.
+
+## Docker
+
+Run NodeHQ in a container with Docker Compose. The image runs as a non-root user and keeps NodeHQ on loopback inside the container; Compose publishes it only on the host's loopback address.
+
+```sh
+git clone https://github.com/tylerscott-scott/nodehq
+cd nodehq
+cp .env.example .env
+cp devices.local.example.json devices.local.json
+docker compose up -d
+```
+
+For an instant read-only preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`), start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg http://127.0.0.1:8840` on the Docker host. Edit `devices.local.json` and run `docker compose restart` to apply device changes. Check status with `docker compose ps`.
 
 ## Prerequisites
 
