@@ -305,7 +305,7 @@ class TerminalManager:
         elif verb == "ls":
             out = ["README.md   nodehq/   scripts/   tests/"]
         elif verb == "uname":
-            out = ["Demo workstation"]
+            out = ["Demo Mac Studio"]
         elif verb == "uptime":
             out = ["up 14 days, 6:42, 2 users, load averages: 1.48 1.62 1.54"]
         elif verb == "date":

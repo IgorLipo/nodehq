@@ -3,6 +3,7 @@ import { Sha256 } from "./sha256.js";
 const state = {
   activeTab: "connections",
   serverDemo: false,
+  readOnly: false,
   demo: null,
   themes: ["theme-glacier", "theme-slate", "theme-dusk"],
   themeIdx: 0,
@@ -101,8 +102,8 @@ function syncDemoUI() {
   const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
     lastFleet.devices?.some(device => device.is_self && device.status === "online");
   const dot = disconnected ? "dot-gray" : state.demo ? "dot-amber" : active ? "dot-green" : "dot-gray";
-  const label = disconnected ? "Disconnected" : state.demo ? "Demo" : "Live";
-  const detail = disconnected ? "Disconnected" : state.demo ? "Simulated tailnet" :
+  const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
+  const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
     active ? "Tailscale active" : "Tailscale unavailable";
   btn.disabled = state.demo === null || state.serverDemo;
   btn.title = btn.disabled ? detail : detail + " · Switch Demo / Live";
@@ -253,7 +254,7 @@ function actionButtons(d) {
   if (tabs.includes("terminal")) html += '<button type="button" class="hw-act" data-jump="terminal">Host Terminal</button>';
   else if (canCopySSH(d)) html += '<button type="button" class="hw-act" data-copy-ssh="' + id + '">Copy SSH</button>';
   if (tabs.includes("files")) html += '<button type="button" class="hw-act" data-jump="files">Host Files</button>';
-  if (d.wol_eligible) html += '<button type="button" class="hw-act" data-wol="' + escapeHtml(d.wol_id || d.id) + '">Wake</button>';
+  if (d.wol_eligible && !state.readOnly) html += '<button type="button" class="hw-act" data-wol="' + escapeHtml(d.wol_id || d.id) + '">Wake</button>';
   html += '<button type="button" class="hw-act" data-menu-device="' + id + '">Options</button>';
   return html + "</div>";
 }
@@ -261,7 +262,7 @@ function actionButtons(d) {
 function libraryCard(d, starred) {
   const dotCls = dotClassFor(d.status);
   const statusTxt = d.status_label || d.status || "Offline";
-  const wakeBtn = d.wol_eligible
+  const wakeBtn = d.wol_eligible && !state.readOnly
     ? '<button type="button" class="hw-wake-link" data-wol="' + escapeHtml(d.wol_id || d.id) + '">Wake</button>'
     : "";
   return (
@@ -332,7 +333,7 @@ function renderFleet(data) {
   const selfDev = (data.devices || []).find((d) => d.is_self);
   const wolBtn = qs("wol-device-btn");
   if (wolBtn) {
-    const wakeable = (data.devices || []).filter((d) => d.wol_eligible);
+    const wakeable = state.readOnly ? [] : (data.devices || []).filter((d) => d.wol_eligible);
     const win = wakeable.find((d) => (d.wol_id || d.id) === "windows-pc") || wakeable[0];
     if (win) {
       wolBtn.classList.remove("hidden");
@@ -516,7 +517,7 @@ function populateModelSelects(modelsBlock) {
     if (el && el.innerHTML !== opts) el.innerHTML = opts;
     if (el) {
       el.value = modelsBlock?.active_model_id || "";
-      el.disabled = !opts || !(state.demo || modelsBlock.switch_supported === true);
+      el.disabled = state.readOnly || !opts || !(state.demo || modelsBlock.switch_supported === true);
     }
   }
 }
@@ -637,6 +638,7 @@ async function fetchLocalAI() {
 }
 
 async function handleModelSwitch(modelId) {
+  if (state.readOnly) return;
   if (!state.demo && state.lastLocalAI?.models?.switch_supported !== true) return;
   try {
     const res = await apiFetch(apiUrl("/api/local-ai/switch"), {
@@ -653,6 +655,7 @@ async function handleModelSwitch(modelId) {
 }
 
 async function runSpeedTest() {
+  if (state.readOnly) return;
   const btns = [qs("run-speedtest-btn"), qs("side-speedtest-btn")].filter(Boolean);
   btns.forEach((b) => (b.disabled = true));
   try {
@@ -927,6 +930,10 @@ function clearWolToast() {
 }
 
 async function triggerWoL(deviceId = "windows-pc") {
+  if (state.readOnly) {
+    showDeckToast("Read-only demo");
+    return;
+  }
   try {
     const res = await apiFetch(apiUrl("/api/fleet/wol"), {
       method: "POST",
@@ -970,7 +977,7 @@ function renderServices(data) {
     qs("services-grid").innerHTML = (data.services || [])
       .map((s) => {
         const btns = (s.actions || [])
-          .filter((action) => action !== "restart" || state.demo || s.switch_supported === true)
+          .filter((action) => !state.readOnly && (action !== "restart" || state.demo || s.switch_supported === true))
           .map((a) => '<button type="button" class="pill-btn svc-act-btn" data-svc="' + escapeHtml(s.id) + '" data-act="' + escapeHtml(a) + '">' + escapeHtml(a) + "</button>")
           .join("");
         return (
@@ -1138,6 +1145,10 @@ async function sha256Hex(bytes) {
 }
 
 async function handleNodeHQUpload() {
+  if (state.readOnly) {
+    qs("upload-feedback").textContent = "Read-only demo";
+    return;
+  }
   const input = qs("nodehq-file-input");
   const file = input.files && input.files[0];
   if (!file) { qs("upload-feedback").textContent = "Pick a file first."; return; }
@@ -1199,6 +1210,10 @@ async function fetchClipboard() {
 }
 
 async function pushClipboard() {
+  if (state.readOnly) {
+    showDeckToast("Read-only demo");
+    return;
+  }
   const text = qs("clipboard-input").value;
   if (!text.trim()) { showDeckToast("Enter text to send."); return; }
   const res = await apiFetch(apiUrl("/api/clipboard"), {
@@ -1323,6 +1338,11 @@ function scheduleTrackpadScreenRefresh() {
 }
 
 async function sendTrackpadEvent(payload) {
+  if (state.readOnly) {
+    const feedback = qs("trackpad-feedback");
+    if (feedback) feedback.textContent = "Read-only demo";
+    return;
+  }
   if (!state.screenEnabled) return;
   const feedback = qs("trackpad-feedback");
   try {
@@ -1470,7 +1490,7 @@ function deviceTabs(d) {
 
 function getDeviceActions(d) {
   const items = [];
-  if (d.wol_eligible) {
+  if (d.wol_eligible && !state.readOnly) {
     items.push({
       title: "Wake " + d.name + " (Wake-on-LAN)",
       sub: "Send allowlisted magic packet to " + d.name,
@@ -1552,11 +1572,11 @@ function focusCmdInput() {
 function getQuickActions() {
   const actions = [
     { title: "Jump to Screen & Trackpad", sub: "Live display & touch pointer bridge", category: "View", run: () => switchTab("screen") },
-    { title: "Run Local AI Throughput Test", sub: "Benchmark active model tok/s & draft accept", category: "Local AI", run: () => { switchTab("local-ai"); runSpeedTest(); } },
+    ...(state.readOnly ? [] : [{ title: "Run Local AI Throughput Test", sub: "Benchmark active model tok/s & draft accept", category: "Local AI", run: () => { switchTab("local-ai"); runSpeedTest(); } }]),
     { title: "Jump to Connections Home", sub: "Fleet overview & quick controls", category: "View", run: () => switchTab("connections") },
     { title: "Jump to Live Local AI Dashboard", sub: "Generation speed and estimated 24h savings", category: "View", run: () => switchTab("local-ai") },
     { title: "Jump to Tailnet Constellation Map", sub: "Direct vs DERP links & ping sparklines", category: "View", run: () => switchTab("constellation") },
-    ...fleetDevices().filter((d) => d.wol_eligible).map((d) => ({
+    ...fleetDevices().filter((d) => d.wol_eligible && !state.readOnly).map((d) => ({
       title: "Wake " + d.name + " (Wake-on-LAN)",
       sub: "Send allowlisted magic packet to " + d.name,
       category: "WoL",
@@ -1626,7 +1646,19 @@ async function init() {
     const config = await meta.json();
     if (typeof config.demo_mode !== "boolean") throw new Error("Invalid mode");
     state.serverDemo = config.demo_mode;
+    state.readOnly = config.read_only === true;
     state.demo = state.serverDemo || new URLSearchParams(location.search).get("demo") === "1";
+    document.body.classList.toggle("read-only-demo", state.readOnly);
+    if (state.readOnly) {
+      ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn"].forEach((id) => {
+        const el = qs(id);
+        if (el) el.disabled = true;
+      });
+      ["nodehq-file-input", "clipboard-input", "term-input", "new-session-name", "side-model-select", "local-ai-model-select"].forEach((id) => {
+        const el = qs(id);
+        if (el) el.disabled = true;
+      });
+    }
     setScreenEnabled(state.demo || config.screen_control_enabled === true);
     state.liveTmux = !state.demo && config.terminal_mode === "tmux";
     if (!state.demo && !state.liveTmux) state.activeSession = "host";
@@ -1717,6 +1749,10 @@ async function init() {
     if (!cmd) return;
     if (termHistory.items[termHistory.items.length - 1] !== cmd) termHistory.items.push(cmd);
     termHistory.idx = termHistory.items.length;
+    if (state.readOnly) {
+      showDeckToast("Read-only demo");
+      return;
+    }
     const outgoing = !state.liveTmux && state.armedMods.has("Ctrl") && cmd.toLowerCase() === "l" ? "clear" : cmd;
     sendTerminal({ type: "input", data: outgoing });
     state.armedMods.clear();
@@ -1726,11 +1762,19 @@ async function init() {
   qs("new-session-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const inp = qs("new-session-name");
+    if (state.readOnly) {
+      showDeckToast("Read-only demo");
+      return;
+    }
     sendTerminal({ type: "create", name: inp.value.trim() });
     inp.value = "";
   });
   document.querySelectorAll(".chip-btn").forEach((b) => {
     b.addEventListener("click", () => {
+      if (state.readOnly) {
+        showDeckToast("Read-only demo");
+        return;
+      }
       sendTerminal({ type: "input", data: b.dataset.cmd });
     });
   });

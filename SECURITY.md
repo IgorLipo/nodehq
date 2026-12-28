@@ -10,6 +10,8 @@ Run NodeHQ on a trusted, single-user or administratively controlled host. Bind t
 
 **Processes on the host are trusted.** Another process with access to the loopback listener can supply identity headers that look like a Serve request. Protect local accounts and restrict who can run processes on the host. Keep `NODEHQ_ALLOW_NO_AUTH` off for deployments. Reserve it for an unpublished loopback preview. If enabled, an API token grants access to the API’s host capabilities. Keep it in a secret store or a private environment file and send it in a header.
 
+A public hosted demo is a separate mode: `NODEHQ_DEMO=1` plus `PORT` or `NODEHQ_HOSTED_DEMO=1`. That mode is read-only, uses only sanitized sample data, and never enables live shell, filesystem, screen, or Wake-on-LAN adapters. Live deployments must leave `NODEHQ_DEMO` off and keep the loopback bind.
+
 ## Host capabilities
 
 - The default sandbox terminal has a limited command set. Setting `TERMINAL_MODE=tmux` enables commands in real sessions as the NodeHQ OS user and requires a configured Tailscale login allowlist. Use an account with only the permissions these sessions need.

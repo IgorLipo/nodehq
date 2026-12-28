@@ -31,6 +31,13 @@ from nodehq.services.v2_services import (
 
 MAX_CLIPBOARD_BYTES = 100 * 1024
 ALLOWED_INPUT_EVENTS = {"move", "click", "right_click", "scroll"}
+HOSTED_DEMO_FILES = {
+    "Welcome.txt": "Welcome to the NodeHQ read-only demo share.\nThese sample files are in memory only.\n",
+    "Fleet-notes.txt": (
+        "Simulated devices: Mac Studio, Workstation PC, iPhone 17 Pro, Alienware R7.\n"
+        "Addresses use the documentation range 100.64.10.x.\n"
+    ),
+}
 
 def verify_internal_dir_not_symlink_escape(root: Path, dirname: str) -> None:
     """Ensure .nodehq_staging / .nodehq_trash is not a symlink outside root."""
@@ -211,6 +218,8 @@ class NodeHQV2Manager:
         self._uploads: dict[bool, ChunkedUploadManager] = {}
 
     def file_root(self, demo: bool) -> Path:
+        if self.settings.hosted_demo:
+            raise PermissionError("Hosted demo uses an in-memory sample share")
         if not demo:
             return self.settings.file_browser_root
         with self._state_lock:
@@ -218,6 +227,50 @@ class NodeHQV2Manager:
                 self._demo_share = tempfile.TemporaryDirectory(prefix="nodehq-demo-")
                 (Path(self._demo_share.name) / "Welcome.txt").write_text("Welcome to the demo share.\n", encoding="utf-8")
             return Path(self._demo_share.name)
+
+    def hosted_demo_list(self, rel_path: str = "") -> dict[str, Any]:
+        cleaned = rel_path.strip().strip("/")
+        if cleaned:
+            raise FileNotFoundError("Directory not found")
+        entries = [
+            {
+                "name": name,
+                "path": name,
+                "is_dir": False,
+                "size": len(content.encode("utf-8")),
+                "modified_at": "2026-01-01T00:00:00+00:00",
+            }
+            for name, content in HOSTED_DEMO_FILES.items()
+        ]
+        return {
+            "root_name": "demo-share",
+            "path": "",
+            "breadcrumbs": [{"label": "NodeHQ", "path": ""}],
+            "entries": entries,
+            "truncated": False,
+        }
+
+    def hosted_demo_preview(self, rel_path: str) -> dict[str, Any]:
+        name = Path(rel_path.strip()).name
+        if name not in HOSTED_DEMO_FILES or "/" in rel_path.strip().strip("/"):
+            raise FileNotFoundError("File not found")
+        content = HOSTED_DEMO_FILES[name]
+        raw = content.encode("utf-8")
+        return {
+            "name": name,
+            "path": name,
+            "size": len(raw),
+            "mime": "text/plain",
+            "is_binary": False,
+            "truncated": False,
+            "content": content,
+        }
+
+    def hosted_demo_bytes(self, rel_path: str) -> bytes:
+        name = Path(rel_path.strip()).name
+        if name not in HOSTED_DEMO_FILES or "/" in rel_path.strip().strip("/"):
+            raise FileNotFoundError("File not found")
+        return HOSTED_DEMO_FILES[name].encode("utf-8")
 
     def uploads(self, demo: bool) -> ChunkedUploadManager:
         root = self.file_root(demo)
@@ -263,12 +316,12 @@ class NodeHQV2Manager:
             return [round(max(0.4, base + amp * math.sin((t - (19 - i) * 1.2) / 3.0 + phase)), 1) for i in range(20)]
 
         nodes = [
-            {"id": "workstation", "image": "/static/devices/mac-studio.png", "label": "Workstation", "sub": "Desktop Mac · Host", "x": 400, "y": 205, "status": "online", "is_hub": True},
-            {"id": "windows-pc", "image": "/static/devices/windows-pc.png", "label": "Windows PC", "sub": "Windows 11", "x": 670, "y": 130, "status": "online", "is_hub": False},
-            {"id": "iphone", "image": "/static/devices/iphone.png", "label": "iPhone", "sub": "iOS · Mobile", "x": 135, "y": 125, "status": "online", "is_hub": False},
+            {"id": "workstation", "image": "/static/devices/mini-pc.png", "label": "Mac Studio", "sub": "Local Tailscale Host", "x": 400, "y": 205, "status": "online", "is_hub": True},
+            {"id": "windows-pc", "image": "/static/devices/mini-pc.png", "label": "Workstation PC", "sub": "Windows 11", "x": 670, "y": 130, "status": "online", "is_hub": False},
+            {"id": "iphone", "image": "/static/devices/iphone.png", "label": "iPhone 17 Pro", "sub": "iOS · Mobile", "x": 135, "y": 125, "status": "online", "is_hub": False},
             {"id": "ipad", "image": "/static/devices/ipad.png", "label": "iPad", "sub": "Desk Display", "x": 140, "y": 300, "status": "idle", "is_hub": False},
             {"id": "mini-pc", "image": "/static/devices/mini-pc.png", "label": "Linux Mini PC", "sub": "Linux Build Server", "x": 665, "y": 300, "status": "online", "is_hub": False},
-            {"id": "gaming-pc", "image": "/static/devices/gaming-pc.png", "label": "Gaming PC", "sub": "Not joined", "x": 400, "y": 365, "status": "not_joined", "is_hub": False},
+            {"id": "gaming-pc", "image": "/static/devices/gaming-pc.png", "label": "Alienware R7", "sub": "Not joined", "x": 400, "y": 365, "status": "not_joined", "is_hub": False},
         ]
 
         links = [

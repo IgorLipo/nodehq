@@ -1467,6 +1467,15 @@ body.theme-glacier .cmd-device-meta { color: #0F284B; }
   outline-offset: 2px;
 }
 .theme-glacier { --focus-color: #0055b8; }
+body.read-only-demo #quick-upload-btn,
+body.read-only-demo #nodehq-upload-btn,
+body.read-only-demo #clipboard-push-btn,
+body.read-only-demo #run-speedtest-btn,
+body.read-only-demo #side-speedtest-btn,
+body.read-only-demo #wol-device-btn,
+body.read-only-demo .chip-btn,
+body.read-only-demo .mod-btn,
+body.read-only-demo #new-session-form { opacity: 0.55; }
 .connection-error {
   display: flex;
   align-items: center;

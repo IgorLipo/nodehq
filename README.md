@@ -55,6 +55,10 @@ NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq
 
 Open `http://127.0.0.1:8840/`. The preview supplies simulated devices, a temporary file share and a sandbox terminal. No-auth requires `NODEHQ_DEMO=1`. It accepts a loopback peer and a Host of `localhost`, `127.0.0.1` or `[::1]`, optionally with a port. Tailscale identity, Funnel and forwarded headers are rejected, even from a loopback connection. Live screen capture, pointer control and tmux are unavailable in this mode. Stop the preview with Ctrl+C before starting the live dashboard.
 
+### Hosted read-only demo
+
+Grok Build and other PaaS hosts can publish a public sample dashboard without Tailscale. Set `NODEHQ_DEMO=1`. When `PORT` is present, or when `NODEHQ_HOSTED_DEMO=1`, NodeHQ binds `0.0.0.0` on `PORT` (falling back to `NODEHQ_PORT`) and serves a strictly read-only demo: sanitized sample devices, in-memory sample files, simulated Local AI metrics, and no shell, host filesystem, or write mutations. The default live dashboard still binds loopback only when `NODEHQ_DEMO` is off. `app.py` is the hosted entrypoint and forces this read-only demo mode.
+
 ## Docker
 
 Run NodeHQ in a container with Docker Compose. The image runs as a non-root user and keeps NodeHQ on loopback inside the container; Compose publishes it only on the host's loopback address.

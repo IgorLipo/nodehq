@@ -29,7 +29,7 @@ def main(argv=None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     settings = load_settings()
     host = settings.host if args.host is None else args.host
-    validate_bind(host, settings.allow_no_auth, settings.allow_non_loopback)
+    validate_bind(host, settings.allow_no_auth, settings.allow_non_loopback, hosted_demo=settings.hosted_demo)
     from nodehq.main import create_app, TERMINAL_MAX_BYTES
 
     uvicorn.run(create_app(replace(settings, host=host)), host=host, port=settings.port,

@@ -135,7 +135,10 @@ try {
   assert.ok(await page.locator("#mode-dot.dot-amber").count());
   assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
-  assert.ok((await page.textContent("#fleet-grid")).includes("Gaming PC"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware R7"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));
   await assertNoHorizontalOverflow(page, "connections-1440x900");
   await screenshot(page, "v2-connections-home-1440x900.png");
   await screenshot(page, "v21-library-1440x900.png");
@@ -148,7 +151,7 @@ try {
   assert.equal(await page.locator('[data-copy-ssh="gaming-pc"], [data-copy-ssh="iphone"], [data-copy-ssh="ipad"]').count(), 0);
   await page.click('[data-copy-ssh="windows-pc"]');
   await page.waitForFunction(() => document.querySelector("#deck-toast").textContent.includes("Copied ssh"));
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "ssh windows-pc.tailnet.ts.net");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "ssh workstation-pc.tailnet.ts.net");
   assert.ok(await page.locator("#panel-connections").isVisible());
   assert.equal(await page.locator('#fleet-grid [data-jump="terminal"]').count(), 1);
   assert.ok(await page.locator('[data-device-id="workstation"] [data-jump="terminal"]').isVisible());
@@ -165,12 +168,12 @@ try {
   await screenshot(page, "v21-compact-1440x900.png");
   await page.click('.view-switch-btn[data-view="library"]');
   await page.waitForSelector(".hw-card .hw-img");
-  await page.click('.hw-star[data-star="ipad"]');
-  await page.waitForFunction(() => document.querySelector("#fleet-grid .hw-card")?.dataset.deviceId === "ipad");
+  await page.click('.hw-star[data-star="windows-pc"]');
+  await page.waitForFunction(() => document.querySelector("#fleet-grid .hw-card")?.dataset.deviceId === "windows-pc");
   await page.reload({ waitUntil: "networkidle" });
   await page.waitForSelector(".hw-card");
-  assert.equal(await page.locator("#fleet-grid .hw-card").first().getAttribute("data-device-id"), "ipad");
-  await page.click('.hw-star[data-star="ipad"]');
+  assert.equal(await page.locator("#fleet-grid .hw-card").first().getAttribute("data-device-id"), "windows-pc");
+  await page.click('.hw-star[data-star="windows-pc"]');
   await page.click("#cmd-open-btn");
   await page.fill("#cmd-filter-input", "refresh");
   await Promise.all([
@@ -264,7 +267,7 @@ try {
     document.querySelector("#term-input-form").requestSubmit();
   });
   await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("$ help"));
-  assert.equal(await page.textContent("#term-active-label"), "workstation.tailnet.ts.net · local-ai");
+  assert.equal(await page.textContent("#term-active-label"), "mac-studio.tailnet.ts.net · local-ai");
 
   // Exercise failure and recovery without connecting the test server to a real tailnet.
   await page.route("**/api/meta", route => route.fulfill({ status: 401, json: { detail: "Missing identity" } }));

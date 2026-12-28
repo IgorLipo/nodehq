@@ -28,16 +28,22 @@ class _PrivateLogFile(logging.FileHandler):
 
 
 def configure_audit(settings: Settings) -> logging.Logger:
+    # Each application owns its handlers, including when several apps share a process.
+    logger = logging.Logger("nodehq.audit", level=logging.INFO)
+    logger.propagate = False
+    logger.addHandler(logging.StreamHandler())
+    if settings.hosted_demo:
+        return logger
     data_dir = Path("data") if str(settings.fleet_db_path) == ":memory:" else settings.fleet_db_path.parent
     path = settings.audit_log or data_dir / "audit.jsonl"
     if path.resolve().is_relative_to(settings.file_browser_root.resolve()):
         raise ValueError("NODEHQ_AUDIT_LOG must be outside FILE_BROWSER_ROOT")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Each application owns its handlers, including when several apps share a process.
-    logger = logging.Logger("nodehq.audit", level=logging.INFO)
-    logger.addHandler(_PrivateLogFile(path))
-    logger.addHandler(logging.StreamHandler())
-    logger.propagate = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        logger.addHandler(_PrivateLogFile(path))
+    except OSError:
+        # Hosted filesystems can be read-only; keep the process alive and log to stderr.
+        pass
     return logger
 
 
