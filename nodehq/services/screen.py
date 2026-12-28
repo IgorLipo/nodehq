@@ -23,7 +23,7 @@ def get_screen_info(settings: Settings, demo: bool = False) -> dict[str, Any]:
         "vnc_label": settings.screen_vnc_label,
         "snapshot_url": "/api/screen/snapshot" + ("?demo=1" if demo else ""),
         "refresh_interval_ms": 3000,
-        "host": "Workstation · Display 1" if demo else socket.gethostname(),
+        "host": "Mac Studio · Display 1" if demo else socket.gethostname(),
         "snapshot_enabled": demo or (settings.screen_control_enabled and not settings.allow_no_auth),
         "transport": "Demo snapshot" if demo else {"vnc": "VNC", "capture": "Host screen capture", "disabled": "Disabled"}[mode],
     }
@@ -40,7 +40,7 @@ def render_demo_snapshot_png(width: int = 960, height: int = 540) -> bytes:
         draw.line([(0, y), (width, y)], fill=(20, 27, 40), width=1)
 
     draw.rectangle([(0, 0), (width, 32)], fill=(18, 24, 36))
-    draw.text((16, 10), "Workstation  |  Tailscale Screen Bridge (Demo)  |  Display 1", fill=(214, 224, 240))
+    draw.text((16, 10), "Mac Studio  |  Tailscale Screen Bridge (Demo)  |  Display 1", fill=(214, 224, 240))
     ts_str = time.strftime("%H:%M:%S")
     draw.text((width - 96, 10), ts_str, fill=(56, 189, 248))
 

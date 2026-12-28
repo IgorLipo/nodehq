@@ -16,10 +16,18 @@ def enabled(*names: str) -> bool:
     return value.strip().lower() in {"1", "yes", "true"}
 
 
-def validate_bind(host: str, allow_no_auth: bool, allow_non_loopback: bool) -> None:
+def validate_bind(host: str, allow_no_auth: bool, allow_non_loopback: bool, hosted_demo: bool = False) -> None:
+    if hosted_demo:
+        return
     if host not in LOOPBACK_HOSTS and (allow_no_auth or not allow_non_loopback):
         raise ValueError("Refusing non-loopback bind. Use loopback for no-auth mode. "
                          "Authenticated non-loopback binds require NODEHQ_ALLOW_NON_LOOPBACK=1.")
+
+
+def _listen_port(hosted_demo: bool) -> int:
+    if hosted_demo and os.environ.get("PORT", "").strip():
+        return numeric_env("PORT", 8840, 1, 65535)
+    return numeric_env("NODEHQ_PORT", 8840, 1, 65535)
 
 
 def numeric_env(name: str, default: int | float, minimum: int, maximum: int | None = None):
@@ -94,6 +102,7 @@ class Settings:
     allow_no_auth: bool = False
     screen_control_enabled: bool = False
     allow_non_loopback: bool = False
+    hosted_demo: bool = False
     blender_render_dir: Path | None = None
     blender_log_path: Path | None = None
     blender_total_frames: int = 240
@@ -103,6 +112,8 @@ class Settings:
     def __post_init__(self) -> None:
         if self.allow_no_auth and not self.demo_mode:
             raise ValueError("NODEHQ_ALLOW_NO_AUTH requires NODEHQ_DEMO=1")
+        if self.hosted_demo and not self.demo_mode:
+            raise ValueError("Hosted demo requires NODEHQ_DEMO=1")
         token = self.api_token.strip()
         if self.api_token and (not self.api_token.isascii() or len(token) < 16):
             raise ValueError("NODEHQ_API_TOKEN must contain at least 16 ASCII characters")
@@ -112,12 +123,18 @@ class Settings:
 def load_settings(dotenv_path: Path | None = None) -> Settings:
     load_dotenv_file(dotenv_path)
 
-    host = os.environ.get("NODEHQ_HOST", "127.0.0.1").strip() or "127.0.0.1"
-    allow_non_loopback = enabled("NODEHQ_ALLOW_NON_LOOPBACK")
-    allow_no_auth = enabled("NODEHQ_ALLOW_NO_AUTH")
-    validate_bind(host, allow_no_auth, allow_non_loopback)
-
     demo_mode = enabled("NODEHQ_DEMO", "DEMO")
+    hosted_demo = demo_mode and (enabled("NODEHQ_HOSTED_DEMO") or bool(os.environ.get("PORT", "").strip()))
+    if hosted_demo:
+        host = os.environ.get("NODEHQ_HOST", "").strip() or "0.0.0.0"
+        allow_non_loopback = True
+        allow_no_auth = False
+    else:
+        host = os.environ.get("NODEHQ_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        allow_non_loopback = enabled("NODEHQ_ALLOW_NON_LOOPBACK")
+        allow_no_auth = enabled("NODEHQ_ALLOW_NO_AUTH")
+    validate_bind(host, allow_no_auth, allow_non_loopback, hosted_demo=hosted_demo)
+
     if allow_no_auth and not enabled("NODEHQ_DEMO"):
         raise ValueError("NODEHQ_ALLOW_NO_AUTH requires NODEHQ_DEMO=1")
     default_root = (Path.cwd() / "data" / "shared").resolve()
@@ -141,13 +158,13 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     llm_endpoint(llm_url)
     return Settings(
         host=host,
-        port=numeric_env("NODEHQ_PORT", 8840, 1, 65535),
+        port=_listen_port(hosted_demo),
         tailscale_allowed_users=allowed_users,
         api_token=os.environ.get("NODEHQ_API_TOKEN", ""),
         demo_mode=demo_mode,
         llama_server_url=llm_url,
         file_browser_root=root_path,
-        terminal_mode=os.environ.get("TERMINAL_MODE", "sandbox").strip().lower(),
+        terminal_mode="sandbox" if hosted_demo else os.environ.get("TERMINAL_MODE", "sandbox").strip().lower(),
         screen_vnc_url=os.environ.get("SCREEN_VNC_URL", "").strip(),
         screen_vnc_label=os.environ.get("SCREEN_VNC_LABEL", "macOS Screen Sharing (Tailscale)").strip(),
         allowed_origins=allowed_origins,
@@ -156,13 +173,14 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         cloud_output_usd_per_1m=numeric_env("CLOUD_OUTPUT_USD_PER_1M", 15.0, 0),
         windows_agent_hostname=os.environ.get("WINDOWS_AGENT_HOSTNAME", "Windows PC").strip() or "Windows PC",
         allow_no_auth=allow_no_auth,
-        screen_control_enabled=enabled("NODEHQ_ENABLE_SCREEN_CONTROL") and not allow_no_auth,
+        screen_control_enabled=enabled("NODEHQ_ENABLE_SCREEN_CONTROL") and not allow_no_auth and not hosted_demo,
         audit_log=Path(os.environ["NODEHQ_AUDIT_LOG"]) if os.getenv("NODEHQ_AUDIT_LOG") else None,
         allow_non_loopback=allow_non_loopback,
+        hosted_demo=hosted_demo,
         blender_render_dir=Path(blender_dir_raw).resolve() if blender_dir_raw else None,
         blender_log_path=Path(blender_log_raw).resolve() if blender_log_raw else None,
         blender_total_frames=numeric_env("BLENDER_TOTAL_FRAMES", 240, 1),
-        wol_allowlist=tuple(load_wol_allowlist().items()),
+        wol_allowlist=() if hosted_demo else tuple(load_wol_allowlist().items()),
         local_llm_label=os.environ.get("LOCAL_LLM_LABEL", "").strip() or "Local AI",
         local_llm_configured=bool(llm_url),
     )

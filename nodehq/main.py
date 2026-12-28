@@ -78,7 +78,7 @@ DOCS_CSP = ("default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'uns
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
-    validate_bind(cfg.host, cfg.allow_no_auth, cfg.allow_non_loopback)
+    validate_bind(cfg.host, cfg.allow_no_auth, cfg.allow_non_loopback, hosted_demo=cfg.hosted_demo)
     if settings is None and cfg.allow_no_auth:
         # Only the launcher controls both the actual listener and proxy-header handling.
         raise ValueError("Launch the no-auth preview with python -m nodehq or nodehq")
@@ -121,6 +121,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             expected = verify_host(request, cfg)
             if "token" in request.query_params:
                 raise HTTPException(401, "Use a token header")
+            if cfg.hosted_demo and request.method not in {"GET", "HEAD", "OPTIONS"}:
+                raise HTTPException(403, "Read-only demo")
             if (path.startswith("/api/") and path != "/api/health") or is_doc:
                 request.state.actor = verify_request_access(request, cfg)
                 if request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -151,7 +153,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
     def _is_demo(demo: bool | None) -> bool:
-        return cfg.demo_mode or bool(demo)
+        return cfg.demo_mode or cfg.hosted_demo or bool(demo)
 
     @app.get("/api/health")
     async def api_health():
@@ -159,11 +161,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/meta")
     async def api_meta():
-        return {"demo_mode": cfg.demo_mode, "version": __version__,
+        return {"demo_mode": cfg.demo_mode or cfg.hosted_demo, "version": __version__,
                 "blender_configured": cfg.blender_render_dir is not None,
-                "terminal_mode": "demo" if cfg.demo_mode else cfg.terminal_mode,
-                "local_ai_configured": cfg.local_llm_configured, "local_llm_label": cfg.local_llm_label,
-                "screen_control_enabled": cfg.screen_control_enabled and not cfg.allow_no_auth}
+                "terminal_mode": "demo" if (cfg.demo_mode or cfg.hosted_demo) else cfg.terminal_mode,
+                "local_ai_configured": True if cfg.hosted_demo else cfg.local_llm_configured,
+                "local_llm_label": "Local AI" if cfg.hosted_demo else cfg.local_llm_label,
+                "screen_control_enabled": cfg.screen_control_enabled and not cfg.allow_no_auth and not cfg.hosted_demo,
+                "read_only": cfg.hosted_demo}
 
     # --- Fleet & Constellation & WoL ---
     @app.get("/api/fleet")
@@ -268,6 +272,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/files/list")
     def api_files_list(path: str = "", demo: bool = False) -> dict[str, Any]:
         try:
+            if cfg.hosted_demo:
+                return app.state.v2.hosted_demo_list(path)
             return list_directory(app.state.v2.file_root(_is_demo(demo)), path)
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -279,6 +285,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/files/preview")
     def api_files_preview(path: str, demo: bool = False) -> dict[str, Any]:
         try:
+            if cfg.hosted_demo:
+                return app.state.v2.hosted_demo_preview(path)
             return preview_file(app.state.v2.file_root(_is_demo(demo)), path)
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -288,6 +296,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/files/download")
     def api_files_download(path: str, demo: bool = False) -> Response:
         try:
+            if cfg.hosted_demo:
+                payload = app.state.v2.hosted_demo_bytes(path)
+                return Response(content=payload, media_type="application/octet-stream",
+                                headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(Path(path).name)})
             handle = open_shared_file(app.state.v2.file_root(_is_demo(demo)), path)
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -405,7 +417,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with tmux_action(websocket, "tmux.attach", effective):
                 attached = await asyncio.to_thread(terminal.attach, name, demo=effective)
             await websocket.send_json({"type": "attached", "session": attached["session"], "mode": attached["mode"],
-                                       "host": "workstation.tailnet.ts.net" if effective else socket.gethostname(),
+                                       "host": "mac-studio.tailnet.ts.net" if effective else socket.gethostname(),
                                        "cwd": attached["cwd"], "lines": attached["banner"],
                                        "sessions": await asyncio.to_thread(terminal.list_sessions, effective)})
             return attached["session"], attached["banner"]
@@ -456,6 +468,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await websocket.send_json({"type": "error", "detail": "JSON object expected"})
                 elif msg.get("type") == "attach":
                     session, last_pane = await attach(str(msg.get("session", default_session)))
+                elif cfg.hosted_demo:
+                    await websocket.send_json({"type": "error", "detail": "Read-only demo"})
                 elif msg.get("type") == "create":
                     with tmux_action(websocket, "tmux.create", effective):
                         created = await asyncio.to_thread(terminal.create_session, str(msg.get("name", "")), demo=effective)
@@ -543,6 +557,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    @app.get("/og.jpg", include_in_schema=False)
+    async def open_graph_image() -> Response:
+        og_path = STATIC_DIR / "og.jpg"
+        if not og_path.is_file():
+            raise HTTPException(404, "Preview image unavailable")
+        return Response(content=og_path.read_bytes(), media_type="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> Response:
         icon_path = STATIC_DIR / "icon-192.png"
@@ -563,4 +585,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 def app() -> FastAPI:
     """Uvicorn's compatibility factory. Local no-auth preview requires the validated launcher."""
+    cfg = load_settings()
+    if cfg.hosted_demo:
+        return create_app(cfg)
     return create_app()

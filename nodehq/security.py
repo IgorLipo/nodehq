@@ -110,6 +110,8 @@ def verify_host(conn: HTTPConnection, settings: Settings) -> str:
     origin = _normalize_origin(f"{scheme}://{hosts[0]}") if len(hosts) == 1 else None
     if origin:
         host = urlsplit(origin).hostname
+        if settings.hosted_demo:
+            return origin
         if settings.allow_no_auth:
             forwarded = any(key == "forwarded" or key.startswith(("tailscale-user-", "x-forwarded-"))
                             for key in map(str.lower, headers.keys()))
@@ -155,6 +157,8 @@ def verify_tailscale_user(headers: Mapping[str, str], settings: Settings,
 
 
 def verify_request_access(conn: HTTPConnection, settings: Settings) -> str:
+    if settings.hosted_demo:
+        return "hosted-demo"
     peer = conn.client.host if conn.client else None
     if not _loopback_peer(peer):
         try:
@@ -191,7 +195,12 @@ def verify_ws_access(websocket: WebSocket, settings: Settings) -> tuple[bool, in
     try:
         expected = verify_host(websocket, settings)
         websocket.state.actor = verify_request_access(websocket, settings)
-        verify_mutating_origin(websocket, settings, expected)
+        if settings.hosted_demo:
+            origins = websocket.headers.getlist("origin")
+            if origins and (len(origins) != 1 or _normalize_origin(origins[0]) is None):
+                raise HTTPException(403, "Origin not allowed")
+        else:
+            verify_mutating_origin(websocket, settings, expected)
     except HTTPException as exc:
         return False, 4000 + exc.status_code, exc.detail
     return True, 1000, "ok"

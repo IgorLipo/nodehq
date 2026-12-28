@@ -72,22 +72,28 @@ def test_fleet_demo_endpoint_has_six_generic_hardware_cards(client: TestClient) 
     assert data["mode"] == "demo"
     assert data["summary"]["total"] == 6
     names = [d["name"] for d in data["devices"]]
-    assert "Gaming PC" in names
-    assert "Workstation" in names
-    assert "Windows PC" in names
+    assert "Alienware R7" in names
+    assert "Mac Studio" in names
+    assert "Workstation PC" in names
+    assert "iPhone 17 Pro" in names
     assert "Linux Mini PC" in names
+    ips = {d["name"]: d["ip"] for d in data["devices"]}
+    assert ips["Mac Studio"] == "100.64.10.10"
+    assert ips["Workstation PC"] == "100.64.10.13"
+    assert ips["iPhone 17 Pro"] == "100.64.10.14"
+    assert all(not str(d["ip"]).startswith("100.64.0.") for d in data["devices"])
 
 
 def test_demo_fleet_ignores_local_device_config(client: TestClient, tmp_path, monkeypatch) -> None:
     _write_devices(tmp_path, monkeypatch, {"lan_devices": [{"id": "gaming-pc", "name": "Office Tower"}]})
     fleet = client.get("/api/fleet?demo=1").json()
     lan = next(d for d in fleet["devices"] if d["id"] == "gaming-pc")
-    assert lan["name"] == "Gaming PC"
-    assert lan["role"] == "Gaming Tower · Home LAN"
+    assert lan["name"] == "Alienware R7"
+    assert lan["role"] == "Studio LAN"
     assert "Office Tower" not in str(fleet)
     topo = client.get("/api/fleet/topology?demo=1").json()
     node = next(n for n in topo["nodes"] if n["id"] == "gaming-pc")
-    assert node["label"] == "Gaming PC"
+    assert node["label"] == "Alienware R7"
 
 
 def test_lan_device_mac_is_wake_on_lan_eligible(tmp_path, monkeypatch) -> None:

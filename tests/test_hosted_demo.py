@@ -1,0 +1,122 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from nodehq.config import load_settings
+from nodehq.main import create_app
+
+
+def test_hosted_demo_bind_uses_port_and_all_interfaces(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NODEHQ_DEMO", "1")
+    monkeypatch.setenv("PORT", "43123")
+    monkeypatch.delenv("NODEHQ_HOST", raising=False)
+    monkeypatch.delenv("NODEHQ_HOSTED_DEMO", raising=False)
+    cfg = load_settings(dotenv_path=tmp_path / ".env.missing")
+    assert cfg.hosted_demo is True
+    assert cfg.demo_mode is True
+    assert cfg.host == "0.0.0.0"
+    assert cfg.port == 43123
+    assert cfg.allow_no_auth is False
+    assert cfg.screen_control_enabled is False
+
+
+def test_demo_off_ignores_paas_port_and_keeps_loopback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("NODEHQ_DEMO", raising=False)
+    monkeypatch.delenv("DEMO", raising=False)
+    monkeypatch.setenv("PORT", "43123")
+    monkeypatch.delenv("NODEHQ_HOST", raising=False)
+    cfg = load_settings(dotenv_path=tmp_path / ".env.missing")
+    assert cfg.hosted_demo is False
+    assert cfg.host == "127.0.0.1"
+    monkeypatch.setenv("NODEHQ_HOST", "0.0.0.0")
+    with pytest.raises(ValueError, match="non-loopback"):
+        load_settings(dotenv_path=tmp_path / ".env.missing")
+
+
+def test_local_demo_preview_stays_loopback_without_hosted_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NODEHQ_DEMO", "1")
+    monkeypatch.setenv("NODEHQ_ALLOW_NO_AUTH", "1")
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("NODEHQ_HOSTED_DEMO", raising=False)
+    monkeypatch.delenv("NODEHQ_HOST", raising=False)
+    cfg = load_settings(dotenv_path=tmp_path / ".env.missing")
+    assert cfg.hosted_demo is False
+    assert cfg.host == "127.0.0.1"
+    monkeypatch.setenv("NODEHQ_HOST", "0.0.0.0")
+    with pytest.raises(ValueError, match="non-loopback"):
+        load_settings(dotenv_path=tmp_path / ".env.missing")
+
+
+def _hosted_client(settings) -> TestClient:
+    cfg = replace(
+        settings,
+        demo_mode=True,
+        hosted_demo=True,
+        allow_no_auth=False,
+        api_token="",
+        host="0.0.0.0",
+        tailscale_allowed_users=(),
+        screen_control_enabled=False,
+        terminal_mode="sandbox",
+    )
+    return TestClient(create_app(cfg), base_url="https://nodehq.example", client=("203.0.113.10", 443))
+
+
+def test_hosted_demo_is_public_read_only_and_sanitized(settings) -> None:
+    client = _hosted_client(settings)
+    headers = {
+        "Host": "nodehq.example",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": "203.0.113.10",
+        "Origin": "https://nodehq.example",
+    }
+    home = client.get("/", headers=headers)
+    assert home.status_code == 200
+    assert "theme-glacier" in home.text
+    meta = client.get("/api/meta", headers=headers).json()
+    assert meta["demo_mode"] is True
+    assert meta["read_only"] is True
+    fleet = client.get("/api/fleet", headers=headers).json()
+    names = [d["name"] for d in fleet["devices"]]
+    assert names[:3] == ["Mac Studio", "Workstation PC", "iPhone 17 Pro"] or set(names) >= {
+        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "Alienware R7"
+    }
+    blob = str(fleet)
+    assert "100.64.10." in blob
+    assert "100.64.0." not in blob
+    assert "AAA" not in blob
+    files = client.get("/api/files/list", headers=headers).json()
+    assert {e["name"] for e in files["entries"]} == {"Welcome.txt", "Fleet-notes.txt"}
+    preview = client.get("/api/files/preview", params={"path": "Welcome.txt"}, headers=headers).json()
+    assert "in memory only" in preview["content"]
+    for method, path in (
+        ("post", "/api/clipboard"),
+        ("post", "/api/files/upload/init"),
+        ("post", "/api/fleet/wol"),
+        ("post", "/api/local-ai/switch"),
+        ("post", "/api/terminal/sessions"),
+        ("post", "/api/screen/input"),
+    ):
+        response = getattr(client, method)(path, headers=headers, json={"text": "nope", "device_id": "windows-pc", "model_id": "demo-model-a", "name": "x", "type": "click", "filename": "x.txt", "total_size": 1})
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Read-only demo"
+
+
+def test_hosted_demo_websocket_rejects_commands(settings) -> None:
+    client = _hosted_client(settings)
+    headers = {"Host": "nodehq.example", "Origin": "https://public-nodehq.example", "X-Forwarded-Proto": "https"}
+    with client.websocket_connect("ws://nodehq.example/ws/terminal", headers=headers) as ws:
+        attached = ws.receive_json()
+        assert attached["mode"] == "demo"
+        assert attached["host"] == "mac-studio.tailnet.ts.net"
+        ws.send_json({"type": "input", "data": "whoami"})
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert "Read-only" in err["detail"]
