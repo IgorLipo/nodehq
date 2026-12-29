@@ -156,6 +156,8 @@ Add a login for each computer under `ssh` in `devices.local.json`, keyed by its 
 
 With `TERMINAL_MODE=tmux`, these devices also get an **SSH** button. It opens a persistent tmux session on the NodeHQ host. Anyone allowed to use the dashboard can then use these logins, so list only accounts you want to expose.
 
+A login often covers servers and shared devices too. Set `TAILSCALE_ALLOWED_DEVICES` to the Tailscale addresses of your own phones and computers so nothing else on that login can open the dashboard.
+
 Use SSH keys that work without a prompt for the account running NodeHQ. Readings never accept a new or changed host key. Open **SSH** once for each computer, compare the fingerprint with the one on that computer, and accept it there.
 
 ### Host and model telemetry

@@ -153,6 +153,11 @@ def verify_tailscale_user(headers: Mapping[str, str], settings: Settings,
         return False, 401, "Missing Tailscale identity or API token"
     if login not in settings.tailscale_allowed_users:
         return False, 403, "Tailscale user not in allowlist"
+    if settings.tailscale_allowed_devices:
+        # Tailscale Serve replaces X-Forwarded-For with the connecting device's own address.
+        device = next((v.strip() for k, v in headers.items() if k.lower() == "x-forwarded-for"), "")
+        if device not in settings.tailscale_allowed_devices:
+            return False, 403, "This device is not in the allowlist"
     return True, 200, "ok"
 
 
