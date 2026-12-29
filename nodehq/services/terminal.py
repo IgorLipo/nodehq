@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -175,10 +176,12 @@ class TerminalManager:
         """Open a peer in its own tmux session, or reconnect one whose SSH has ended."""
         if self.mode != "tmux":
             raise ValueError("SSH sessions require TERMINAL_MODE=tmux")
-        clean = "ssh-" + re.sub(r"[^a-z0-9-]", "-", name.lower())[:28]
+        # The digest ties a session to one login, so a changed target never reuses an old one.
+        digest = hashlib.sha256("\0".join(argv).encode()).hexdigest()[:8]
+        clean = f"ssh-{re.sub(r'[^a-z0-9-]', '-', name.lower())[:19]}-{digest}"
         exists = any(s["name"] == clean for s in self.list_sessions())
         # remain-on-exit keeps SSH's error on screen. respawn-pane refuses while SSH is still running.
-        command = (["respawn-pane", "-t", f"={clean}:"] if exists else
+        command = (["respawn-pane", "-t", f"={clean}:", *argv] if exists else
                    ["new-session", "-d", "-s", clean, *argv, ";",
                     "set-option", "-w", "-t", f"={clean}:", "remain-on-exit", "on"])
         try:

@@ -3,6 +3,7 @@
 from dataclasses import replace
 import json
 import subprocess
+import sys
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -11,7 +12,8 @@ import pytest
 from nodehq.main import create_app
 from nodehq.services import remote
 
-TAILNET = "example.ts.net"
+TAILNET = "tailnet.ts.net"
+REAL_POPEN = subprocess.Popen
 MAC = """@os
 Darwin
 @cpu
@@ -56,7 +58,9 @@ def peer(host="build-node." + TAILNET, **extra):
 
 def test_target_matches_only_configured_hosts_in_this_tailnet(devices_file):
     assert remote.ssh_target(peer(), TAILNET) == {"host": "build-node." + TAILNET, "user": "demo", "port": 22}
-    assert remote.ssh_target(peer("build-node.other.ts.net"), TAILNET) is None
+    devices_file({"node": {"user": "demo"}})
+    assert remote.ssh_target(peer("node." + TAILNET), TAILNET)
+    assert remote.ssh_target(peer("node.example.ts.net"), TAILNET) is None
     assert remote.ssh_target(peer("another." + TAILNET), TAILNET) is None
     assert remote.ssh_target(peer(is_self=True), TAILNET) is None
 
@@ -79,14 +83,42 @@ def test_parses_mac_and_linux():
         remote.parse_readings("Welcome!")
 
 
-def test_collect_never_accepts_a_host_key_or_prompts(monkeypatch):
+@pytest.mark.parametrize("bad", [
+    LINUX.replace("40%", "4000%"),
+    LINUX.replace("MemAvailable:   12582912", "MemAvailable:   99999999"),
+    LINUX.replace("cpu  150 0 150 900", "cpu  50 0 50 1000"),
+])
+def test_impossible_readings_are_rejected(bad):
+    with pytest.raises(ValueError):
+        remote.parse_readings(bad)
+
+
+def fake_ssh(monkeypatch, program):
     calls = []
-    monkeypatch.setattr(remote.subprocess, "run",
-                        lambda argv, **kw: calls.append(argv) or SimpleNamespace(stdout=LINUX))
-    remote.collect({"host": "h.ts.net", "user": "demo", "port": 2222})
+
+    def popen(argv, **kwargs):
+        calls.append(argv)
+        return REAL_POPEN([sys.executable, "-c", program], **kwargs)
+    monkeypatch.setattr(remote.subprocess, "Popen", popen)
+    return calls
+
+
+TARGET = {"host": "node.tailnet.ts.net", "user": "demo", "port": 2222}
+
+
+def test_collect_never_accepts_a_host_key_or_prompts(monkeypatch):
+    calls = fake_ssh(monkeypatch, f"import sys; sys.stdin.read(); print({LINUX!r})")
+    assert remote.collect(TARGET)["cpu_pct"] == 50.0
     argv = calls[0]
     assert {"BatchMode=yes", "StrictHostKeyChecking=yes"} <= set(argv)
-    assert argv[-7:] == ["-p", "2222", "-l", "demo", "--", "h.ts.net", "sh -s"]
+    assert argv[-7:] == ["-p", "2222", "-l", "demo", "--", "node.tailnet.ts.net", "sh -s"]
+
+
+@pytest.mark.parametrize("program", ["while True: print('x' * 1000)", "raise SystemExit(255)"])
+def test_collect_stops_on_endless_output_and_failure(monkeypatch, program):
+    fake_ssh(monkeypatch, program)
+    with pytest.raises(ValueError):
+        remote.collect(TARGET)
 
 
 @pytest.mark.parametrize("result", ["ok", "failed"])
@@ -96,7 +128,7 @@ def test_readings_are_cached_and_failures_are_visible(devices_file, monkeypatch,
     def collect(target):
         calls.append(target)
         if result == "failed":
-            raise subprocess.CalledProcessError(255, "ssh")
+            raise ValueError("SSH failed")
         return remote.parse_readings(LINUX)
     monkeypatch.setattr(remote, "collect", collect)
     readings = remote.RemoteReadings()
@@ -120,10 +152,14 @@ def test_ssh_session_route_uses_the_server_side_target(settings, devices_file, m
                         lambda argv, **kw: calls.append(argv[1:]) or SimpleNamespace(returncode=0, stdout=""))
     client = TestClient(app, base_url="http://localhost", headers={"X-API-Token": settings.api_token})
     reply = client.post("/api/terminal/sessions", json={"device_id": "n1", "host": "evil"})
-    assert reply.json()["session"]["name"] == "ssh-build-node"
+    name = reply.json()["session"]["name"]
+    assert name.startswith("ssh-build-node-") and len(name) <= 32
     created = next(c for c in calls if c[0] == "new-session")
     assert created[4:11] == ["ssh", "-p", "22", "-l", "demo", "--", "build-node." + TAILNET]
     assert client.post("/api/terminal/sessions", json={"device_id": "n2"}).status_code == 400
+    devices_file({"build-node": {"user": "other"}})
+    changed = client.post("/api/terminal/sessions", json={"device_id": "n1"})
+    assert changed.json()["session"]["name"] != name
 
 
 def test_sandbox_mode_refuses_ssh(client, devices_file, monkeypatch):

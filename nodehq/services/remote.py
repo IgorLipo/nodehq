@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from typing import Any
 
 from nodehq.devices import local_devices
@@ -14,6 +15,7 @@ from nodehq.services.telemetry import parse_top_cpu, parse_vm_stat
 
 REFRESH_SECONDS = 30
 STALE_SECONDS = 120
+MAX_REPLY_BYTES = 64 * 1024
 USER = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
 
@@ -99,8 +101,12 @@ def parse_readings(text: str) -> dict[str, Any]:
             total = round(memory["MemTotal"] / 1024**2, 1)
             used = round((memory["MemTotal"] - memory["MemAvailable"]) / 1024**2, 1)
     disk = re.search(r"\s(\d+)%\s", " ".join(sections.get("disk", [])))
-    return {"cpu_pct": cpu, "ram_used_gb": used, "ram_total_gb": total,
-            "disk_percent": int(disk[1]) if disk else None}
+    percent = int(disk[1]) if disk else None
+    if any(value is not None and not 0 <= value <= 100 for value in (cpu, percent)):
+        raise ValueError("Reading out of range")
+    if used is not None and total is not None and not 0 <= used <= total < 1024**2:
+        raise ValueError("Reading out of range")
+    return {"cpu_pct": cpu, "ram_used_gb": used, "ram_total_gb": total, "disk_percent": percent}
 
 
 def collect(target: dict[str, Any] | None) -> dict[str, Any]:
@@ -112,9 +118,24 @@ def collect(target: dict[str, Any] | None) -> dict[str, Any]:
     argv = ["sh", "-s"] if target is None else [
         *ssh_argv(target, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                   "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes"), "sh -s"]
-    result = subprocess.run(argv, input=SCRIPT, capture_output=True, text=True, errors="replace",
-                            timeout=20, check=True)
-    return parse_readings(result.stdout)
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    deadline = threading.Timer(20, process.kill)
+    deadline.start()
+    try:
+        with suppress(BrokenPipeError):
+            process.stdin.write(SCRIPT.encode())
+            process.stdin.close()
+        reply = process.stdout.read(MAX_REPLY_BYTES + 1)
+        if len(reply) > MAX_REPLY_BYTES:
+            raise ValueError("Reply too large")
+        if process.wait():
+            raise ValueError("SSH failed")
+    finally:
+        deadline.cancel()
+        process.kill()
+        process.wait()
+        process.stdout.close()
+    return parse_readings(reply.decode("utf-8", errors="replace"))
 
 
 class RemoteReadings:
@@ -133,7 +154,7 @@ class RemoteReadings:
         reading = None
         try:
             reading = collect(target)
-        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        except (OSError, ValueError, IndexError, ArithmeticError):
             pass
         finally:
             with self._lock:
