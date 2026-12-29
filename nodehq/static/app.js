@@ -2035,6 +2035,11 @@ async function init() {
     if (!state.localAIHidden && (state.activeTab === "connections" || state.activeTab === "local-ai")) fetchLocalAI();
     if (state.activeTab === "constellation") fetchTopology();
   }, 2500);
+  setInterval(() => {
+    // Redrawing the cards would drop keyboard focus, so wait until it leaves them.
+    if (state.demo || document.hidden || state.activeTab !== "connections" || qs("fleet-grid").querySelector(":focus-visible")) return;
+    fetchFleet();
+  }, 10000);
 }
 
 window.addEventListener("hashchange", () => { lastFocusedDeviceHash = null; focusDeviceFromHash(); });
