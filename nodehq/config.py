@@ -5,6 +5,7 @@ import os
 import re
 from urllib.parse import urlsplit
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 
 from nodehq.devices import load_wol_allowlist
@@ -139,6 +140,7 @@ class Settings:
     blender_total_frames: int = 240
     wol_allowlist: tuple[tuple[str, str], ...] = ()
     audit_log: Path | None = None
+    tailscale_allowed_devices: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.allow_no_auth and not self.demo_mode:
@@ -179,6 +181,10 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     users_raw = os.environ.get("TAILSCALE_ALLOWED_USERS", "").strip()
     allowed_users = tuple(u.strip().lower() for u in users_raw.split(",") if u.strip())
 
+    # Normalized here so a typo stops startup instead of silently locking a device out.
+    allowed_devices = tuple(
+        str(ip_address(d.strip())) for d in os.environ.get("TAILSCALE_ALLOWED_DEVICES", "").split(",") if d.strip())
+
     origins_raw = os.environ.get("NODEHQ_ALLOWED_ORIGINS", "").strip()
     allowed_origins = tuple(o.strip() for o in origins_raw.split(",") if o.strip())
 
@@ -191,6 +197,7 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         host=host,
         port=_listen_port(hosted_demo),
         tailscale_allowed_users=allowed_users,
+        tailscale_allowed_devices=allowed_devices,
         api_token=os.environ.get("NODEHQ_API_TOKEN", ""),
         demo_mode=demo_mode,
         llama_server_url=llm_url,

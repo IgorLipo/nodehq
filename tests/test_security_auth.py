@@ -372,3 +372,16 @@ def test_live_funnel_rejected_even_with_valid_credentials(client, value):
         with client.websocket_connect("ws://localhost/ws/terminal", headers=headers):
             pass
     assert closed.value.code == 4403
+
+
+def test_only_listed_devices_get_in(settings):
+    from dataclasses import replace
+
+    cfg = replace(settings, api_token="", tailscale_allowed_users=("operator@example.test",),
+                  tailscale_allowed_devices=("100.64.0.5",))
+    client = TestClient(create_app(cfg), client=("127.0.0.1", 12345), base_url="http://127.0.0.1")
+    headers = {"Tailscale-User-Login": "operator@example.test", "X-Forwarded-Proto": "https",
+               "Host": "node.example.ts.net"}
+    assert client.get("/api/meta", headers=headers).status_code == 403
+    assert client.get("/api/meta", headers=headers | {"X-Forwarded-For": "100.64.0.2"}).status_code == 403
+    assert client.get("/api/meta", headers=headers | {"X-Forwarded-For": "100.64.0.5"}).status_code == 200
