@@ -31,6 +31,7 @@ from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, preview_file, open_shared_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
+from nodehq.services.remote import RemoteReadings, ssh_argv, ssh_target
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
 from nodehq.services.terminal import TerminalManager
 from nodehq.services.transfers import TransferError, TransferStore
@@ -226,6 +227,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            app.state.readings.close()
             for handler in audit.handlers:
                 handler.close()
 
@@ -246,6 +248,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allowlist_configured=bool(cfg.tailscale_allowed_users),
         local_ai_configured=cfg.local_llm_configured,
     )
+    app.state.readings = RemoteReadings()
     app.state.v2 = NodeHQV2Manager(cfg, audit)
     # Demo servers never get a spool, so no transfer route can touch disk there.
     app.state.transfers = None if (cfg.demo_mode or cfg.hosted_demo) else TransferStore(cfg.file_browser_root)
@@ -330,11 +333,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Fleet & Constellation & WoL ---
     @app.get("/api/fleet")
     def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_fleet_status(
+        fleet = get_fleet_status(
             demo=_is_demo(demo),
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
+        if _is_demo(demo):
+            return fleet
+        return app.state.readings.decorate(fleet, terminal=app.state.terminal.mode == "tmux")
 
     @app.get("/api/fleet/topology")
     def api_fleet_topology(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -681,6 +687,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             record(conn, event, "ok")
 
+    def open_ssh(device_id: str) -> dict[str, Any]:
+        # The client sends only an ID. The host and login come from Tailscale and local configuration.
+        fleet = get_fleet_status(wol_allowlist=cfg.wol_allowlist)
+        device = next((d for d in fleet["devices"] if d["id"] == device_id), None)
+        target = ssh_target(device, fleet["tailnet"]) if device else None
+        if target is None:
+            raise ValueError("Add this device under ssh in devices.local.json first")
+        return terminal.create_ssh_session(target["host"].split(".")[0], ssh_argv(target))
+
     @app.get("/api/terminal/sessions")
     def api_terminal_sessions(demo: bool = False):
         effective = _is_demo(demo)
@@ -691,7 +706,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         effective = _is_demo(demo)
         try:
             with tmux_action(request, "tmux.create", effective):
-                created = terminal.create_session(str(payload.get("name", "")), demo=effective)
+                if "device_id" in payload and not effective:
+                    created = open_ssh(str(payload["device_id"]))
+                else:
+                    created = terminal.create_session(str(payload.get("name", "")), demo=effective)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"session": created, "sessions": terminal.list_sessions(effective)}

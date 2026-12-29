@@ -146,6 +146,18 @@ Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share 
 
 Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` for manual setup, to customize names, icons, and the primary device group. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads these targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
 
+### SSH terminals and readings for other computers
+
+Add a login for each computer under `ssh` in `devices.local.json`, keyed by its MagicDNS name. NodeHQ then reads CPU, memory and disk use from online macOS and Linux peers over SSH. Readings are cached and refreshed about every 30 seconds while the dashboard is open.
+
+```json
+{ "ssh": { "build-node": { "user": "demo", "port": 22 } } }
+```
+
+With `TERMINAL_MODE=tmux`, these devices also get an **SSH** button. It opens a persistent tmux session on the NodeHQ host. Anyone allowed to use the dashboard can then use these logins, so list only accounts you want to expose.
+
+Use SSH keys that work without a prompt for the account running NodeHQ. Readings never accept a new or changed host key. Open **SSH** once for each computer, compare the fingerprint with the one on that computer, and accept it there.
+
 ### Host and model telemetry
 
 Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.

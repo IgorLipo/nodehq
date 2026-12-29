@@ -271,6 +271,7 @@ function actionButtons(d) {
   const tabs = deviceTabs(d);
   let html = '<div class="hw-acts">';
   if (tabs.includes("terminal")) html += '<button type="button" class="hw-act" data-jump="terminal">Host Terminal</button>';
+  else if (canOpenSSH(d)) html += '<button type="button" class="hw-act" data-open-ssh="' + id + '">SSH</button>';
   else if (canCopySSH(d)) html += '<button type="button" class="hw-act" data-copy-ssh="' + id + '">Copy SSH</button>';
   if (tabs.includes("files")) html += '<button type="button" class="hw-act" data-jump="files">Host Files</button>';
   if (d.wol_eligible && !state.readOnly) html += '<button type="button" class="hw-act" data-wol="' + escapeHtml(d.wol_id || d.id) + '">Wake</button>';
@@ -434,6 +435,9 @@ function renderFleet(data) {
   grid.innerHTML = html;
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
+  });
+  grid.querySelectorAll("[data-open-ssh]").forEach((btn) => {
+    btn.addEventListener("click", () => openSSH(findFleetDevice(btn.dataset.openSsh)));
   });
   focusDeviceFromHash();
 
@@ -1532,6 +1536,28 @@ function canCopySSH(d) {
   return d && deviceKind(d) === "compute" && /^(?:[0-9.]+|[0-9a-f:]+)$/i.test(d.tailscale_ip || d.ip || "");
 }
 
+function canOpenSSH(d) {
+  return Boolean(d && d.ssh && d.status === "online" && !state.demo);
+}
+
+async function openSSH(d) {
+  if (!canOpenSSH(d)) return;
+  try {
+    const res = await apiFetch(apiUrl("/api/terminal/sessions"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: d.id }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Could not open SSH");
+    switchTab("terminal");
+    updateTerminalKeys(false);
+    sendTerminal({ type: "attach", session: data.session.name });
+  } catch (error) {
+    showDeckToast(error.message);
+  }
+}
+
 async function copySSH(d) {
   if (!canCopySSH(d) || matchMedia("(max-width: 640px)").matches) return;
   // Only copy a single host argument, even when a device has a custom name.
@@ -1638,6 +1664,12 @@ function getDeviceActions(d) {
     sub: "Open the map and focus " + d.name,
     category: "Map",
     run: () => focusConstellationNode(d.id),
+  });
+  if (canOpenSSH(d)) items.push({
+    title: "Open SSH",
+    sub: d.readings === "failed" ? "No readings. Check the SSH key and host fingerprint here." : "Terminal on " + d.name + " in a persistent session",
+    category: "Open",
+    run: () => openSSH(d),
   });
   if (canCopySSH(d) && !matchMedia("(max-width: 640px)").matches) items.push({ title: "Copy SSH", sub: "Copy a command for this peer", category: "Copy", run: () => copySSH(d) });
   deviceTabs(d).forEach((tab) => {

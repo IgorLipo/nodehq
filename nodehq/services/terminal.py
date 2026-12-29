@@ -171,6 +171,26 @@ class TerminalManager:
         return {"name": s.name, "windows": s.windows, "attached": s.attached, "mode": "demo" if demo else "sandbox", "cwd": s.cwd}
 
     @synchronized
+    def create_ssh_session(self, name: str, argv: list[str]) -> dict[str, Any]:
+        """Open a peer in its own tmux session, or reconnect one whose SSH has ended."""
+        if self.mode != "tmux":
+            raise ValueError("SSH sessions require TERMINAL_MODE=tmux")
+        clean = "ssh-" + re.sub(r"[^a-z0-9-]", "-", name.lower())[:28]
+        exists = any(s["name"] == clean for s in self.list_sessions())
+        # remain-on-exit keeps SSH's error on screen. respawn-pane refuses while SSH is still running.
+        command = (["respawn-pane", "-t", f"={clean}:"] if exists else
+                   ["new-session", "-d", "-s", clean, *argv, ";",
+                    "set-option", "-w", "-t", f"={clean}:", "remain-on-exit", "on"])
+        try:
+            proc = subprocess.run([tmux_bin(), *command], shell=False, capture_output=True,
+                                  text=True, timeout=2, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("tmux unavailable") from exc
+        if proc.returncode != 0 and not exists:
+            raise ValueError("tmux could not create the session")
+        return {"name": clean, "windows": 1, "attached": False, "mode": "tmux"}
+
+    @synchronized
     def attach(self, name: str, demo: bool = True) -> dict[str, Any]:
         sessions = self._demo_sessions if demo else self._sandbox_sessions
         clean = "".join(ch for ch in name.strip() if ch.isalnum() or ch in {"-", "_"})[:32] or self.default_session(demo)
